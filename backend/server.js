@@ -1,5 +1,5 @@
-// Backend de Sentinel Home: API REST, avisos push y la interfaz web.
-
+// Backend de Sentinel Home: API REST (Express + PostgreSQL) y servidor de la app web
+//el concentrador usa token de dispositivo; la app usa sesion (cookie)
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
@@ -16,30 +16,30 @@ const { exigirMiembro, autenticarDispositivo, rechazarDispositivo, quien } = aut
 
 const app = express();
 const PUERTO = process.env.PORT || 3000;
-// DEVICE_TOKEN: token global de la prueba de concepto. Solo lo aceptan las
-// viviendas que aun no tienen token propio (ver auth.js).
+
 if (!process.env.DEVICE_TOKEN) {
   console.warn('Advertencia: DEVICE_TOKEN no esta definido. Los dispositivos solo podran usar el token de su vivienda.');
 }
 
-// Sin NTFY_TOPIC no se envian avisos por ntfy.
+// avisos extra por ntfy (opcional; sin NTFY_TOPIC no se envian)
 const NTFY_URL = (process.env.NTFY_URL || 'https://ntfy.sh').replace(/\/+$/, '');
 const NTFY_TOPIC = process.env.NTFY_TOPIC || '';
-// Quien conozca el tema de ntfy puede leer y publicar avisos, por eso debe ser largo y aleatorio.
+
 if (NTFY_TOPIC && NTFY_TOPIC.length < 20) {
   console.warn('[Seguridad] NTFY_TOPIC es corto y facil de adivinar. Usa uno largo y aleatorio (20 caracteres o mas).');
 }
 
-// Habilita funciones de prueba, como borrar el historial. Apagar en uso real.
+//Habilita funciones de prueba (borrar historial); apagar en uso real
 const MODO_PRUEBAS = String(process.env.MODO_PRUEBAS || '').toLowerCase() === 'true';
 
-// Detras del proxy inverso; sin esto la cookie de sesion no se marca como Secure.
+// Detras del proxy (Caddy): asi la cookie sale como Secure
 app.set('trust proxy', 1);
 app.disable('x-powered-by');
 
 app.use((req, res, next) => {
-  // Con HTTPS (detras del proxy, req.secure sale de X-Forwarded-Proto) se ordena al cliente no volver a usar HTTP
+
   if (req.secure) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
+  //cabeceras de seguridad: nosniff, sin iframes y CSP
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'same-origin');
@@ -49,11 +49,11 @@ app.use((req, res, next) => {
   next();
 });
 
-// La interfaz se sirve desde este servidor, por eso CORS queda cerrado salvo
-// los origenes de CORS_ORIGEN (separados por coma).
+// CORS cerrado salvo los origenes de CORS_ORIGEN
 const ORIGENES_CORS = (process.env.CORS_ORIGEN || '').split(',').map((o) => o.trim()).filter(Boolean);
 app.use(cors({ origin: ORIGENES_CORS.length ? ORIGENES_CORS : false }));
 app.use(express.json({ limit: '100kb' }));
+//Lee la sesion y rechaza cambios con Origin ajeno (CSRF)
 app.use(auth.cargarSesion);
 app.use(auth.verificarOrigen);
 
@@ -62,7 +62,7 @@ app.use((req, _res, next) => {
   next();
 });
 
-// Devuelve los errores del cuerpo; arreglo vacio si el dato es aceptable.
+// Devuelve los errores del cuerpo (vacio si es valido)
 function validarMedicion(cuerpo) {
   const errores = [];
 
@@ -98,6 +98,7 @@ function validarMedicion(cuerpo) {
   return errores;
 }
 
+//comprueba que el servidor y la base de datos responden
 app.get('/salud', async (_req, res) => {
   try {
     const r = await pool.query('SELECT NOW() AS hora');
@@ -112,17 +113,14 @@ app.get('/salud', async (_req, res) => {
   }
 });
 
-// Hora del evento: el concentrador la informa (ocurrido_unix) cuando conoce la hora real, porque un evento guardado en
-// su cola offline puede llegar mucho despues de ocurrir. Si no la trae o no es creible, se usa la hora de llegada.
-// uid_evento hace el reenvio idempotente: la cola puede repetir un evento (por ejemplo si se cayo la conexion antes de
-// recibir la confirmacion) y el servidor no lo duplica.
-// Si un evento que hizo sonar la alarma llega mucho despues de ocurrir (la sirena sono sin conexion), se avisa.
+// evento de alarma que llega con mas de 30 s de atraso = alarma ocurrida sin conexion
 const RETRASO_DIFERIDA_S = Number(process.env.ALARMA_DIFERIDA_S) || 30;
 
+//Registra un evento del concentrador
 app.post('/mediciones', async (req, res) => {
   const disp = await autenticarDispositivo(req).catch(() => null);
   if (!disp) return rechazarDispositivo(res);
-  // La vivienda la fija el token, no lo que diga el cuerpo de la peticion
+
   if (req.body && typeof req.body === 'object') req.body.vivienda_id = disp.viviendaId;
 
   const errores = validarMedicion(req.body);
@@ -140,9 +138,11 @@ app.post('/mediciones', async (req, res) => {
   } = req.body;
   const uid = req.body.uid_evento === undefined || req.body.uid_evento === null ? null : String(req.body.uid_evento);
   const disparo = req.body.disparo === true;
+  // Hora real del evento si es creible; si no, la de llegada
   const marca = resolverMarcaDeTiempo(req.body);
 
   try {
+    //uid_evento unico por vivienda: si la cola reenvia un evento, el INSERT no duplica
     const consulta = `
       INSERT INTO mediciones
         (vivienda_id, zona, nodo_id, sensor_id, variable, valor, unidad, numero_registro,
@@ -159,7 +159,6 @@ app.post('/mediciones', async (req, res) => {
       marca.fecha, marca.origen, uid, disparo
     ]);
 
-    // Ya estaba registrado (reenvio de la cola): se confirma igual para que el concentrador lo saque de su cola
     if (r.rowCount === 0) {
       return res.status(200).json({ ok: true, duplicada: true, mensaje: 'La medicion ya estaba registrada.' });
     }
@@ -168,7 +167,7 @@ app.post('/mediciones', async (req, res) => {
     const diferida = demoraS > RETRASO_DIFERIDA_S;
 
     await registrarSensorSiNuevo(vivienda_id, sensor_id, nodo_id, variable, zona);
-    // Un evento atrasado no demuestra que el nodo este vivo ahora
+
     if (!diferida) await tocarNodo(vivienda_id, nodo_id, 0, null);
 
     if (diferida && disparo) await avisarAlarmaDiferida(vivienda_id, fila, nodo_id);
@@ -188,7 +187,7 @@ app.post('/mediciones', async (req, res) => {
   }
 });
 
-// La alarma sono en casa pero el concentrador no tenia Internet para avisar; al reconectarse llega el evento atrasado.
+// avisa de una alarma que sono sin Internet y llego despues
 async function avisarAlarmaDiferida(viviendaId, fila, nodoId) {
   let texto = describirMotivo(fila.variable, fila.zona);
   const sr = await pool.query('SELECT tipo, nombre FROM sensores WHERE vivienda_id = $1 AND sensor_id = $2',
@@ -263,11 +262,9 @@ app.get('/mediciones/ultima', async (req, res) => {
   }
 });
 
-
 const TIPOS_SENSOR = ['puerta', 'ventana', 'movimiento'];
 
-// Un contacto magnetico reporta "estado_puerta" y puede ser puerta o ventana;
-// un PIR reporta "movimiento" y solo puede ser detector de movimiento.
+//Contacto = puerta o ventana; PIR = movimiento
 function tipoPorVariable(variable) {
   if (variable === 'estado_puerta') return 'puerta';
   if (variable === 'movimiento') return 'movimiento';
@@ -280,7 +277,6 @@ function nombrePorOmision(tipo, zona) {
   return `${tipo === 'ventana' ? 'Ventana' : 'Puerta'}${lugar}`;
 }
 
-// Nombre provisional hasta que el residente lo renombre; lleva el pin para distinguir contactos del mismo nodo.
 function nombreAutomatico(tipo, sensorId, nodoId, zona) {
   let cola = String(sensorId);
   if (nodoId && cola.startsWith(nodoId + '-')) cola = cola.slice(nodoId.length + 1);
@@ -288,7 +284,7 @@ function nombreAutomatico(tipo, sensorId, nodoId, zona) {
   return `${base} ${cola}`.slice(0, 60);
 }
 
-// Da de alta el sensor la primera vez que reporta, salvo que el residente lo haya eliminado.
+// Alta automatica la primera vez que reporta (salvo si el residente lo borro)
 async function registrarSensorSiNuevo(viviendaId, sensorId, nodoId, variable, zona, confirmado = false) {
   const tipo = tipoPorVariable(variable);
   if (!tipo) return;
@@ -304,7 +300,7 @@ async function registrarSensorSiNuevo(viviendaId, sensorId, nodoId, variable, zo
   );
 }
 
-// hace_s: segundos desde que el concentrador escucho al nodo (reporta por lotes).
+//marca el nodo como visto (hace_s = segundos desde que se escucho)
 async function tocarNodo(viviendaId, nodoId, haceS, rssi) {
   const id = limpiarTexto(nodoId, 40);
   if (!id) return;
@@ -319,6 +315,7 @@ async function tocarNodo(viviendaId, nodoId, haceS, rssi) {
   );
 }
 
+// da de alta sensores que solo existian como mediciones
 async function migrarSensoresAntiguos() {
   const hay = await pool.query('SELECT 1 FROM sensores LIMIT 1');
   if (hay.rowCount > 0) return;
@@ -329,7 +326,7 @@ async function migrarSensoresAntiguos() {
       ORDER BY vivienda_id, sensor_id, ocurrido_en DESC`
   );
   for (const f of r.rows) {
-    // Los sensores que ya tenian historial se consideran confirmados
+
     await registrarSensorSiNuevo(f.vivienda_id, f.sensor_id, f.nodo_id, f.variable, f.zona, true);
   }
   if (r.rowCount) console.log(`Sensores migrados desde el historial: ${r.rowCount}`);
@@ -372,7 +369,6 @@ app.get('/sensores', async (req, res) => {
   }
 });
 
-// Alta manual, por si el residente quiere nombrar un sensor antes de que reporte.
 app.post('/sensores', async (req, res) => {
   const { vivienda_id, sensor_id, tipo, nombre, zona } = req.body || {};
   const errores = [];
@@ -402,6 +398,7 @@ app.post('/sensores', async (req, res) => {
   }
 });
 
+//Renombrar o cambiar el tipo de un sensor
 app.patch('/sensores/:id', async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id)) return res.status(400).json({ ok: false, mensaje: 'Identificador invalido.' });
@@ -415,7 +412,6 @@ app.patch('/sensores/:id', async (req, res) => {
     const previo = a.rows[0];
     if (!(await exigirMiembro(req, res, previo.vivienda_id))) return;
 
-    // Un contacto solo puede ser puerta o ventana, y un PIR solo movimiento.
     if (tipo !== undefined && tipo !== previo.tipo) {
       const ult = await pool.query(
         `SELECT variable FROM mediciones WHERE vivienda_id = $1 AND sensor_id = $2
@@ -435,7 +431,7 @@ app.patch('/sensores/:id', async (req, res) => {
     const nuevoNombre = nombre !== undefined ? (limpiarTexto(nombre, 60) || previo.nombre) : previo.nombre;
     const nuevaZona = zona !== undefined ? limpiarTexto(zona, 40) : previo.zona;
     const nuevoTipo = tipo !== undefined ? tipo : previo.tipo;
-    // Editarlo equivale a confirmarlo
+
     await pool.query('UPDATE sensores SET nombre = $2, zona = $3, tipo = $4, confirmado = TRUE WHERE id = $1',
                      [id, nuevoNombre, nuevaZona, nuevoTipo]);
     await registrarAccion(previo.vivienda_id, 'sensor_editado', previo.nombre, nuevoNombre, quien(req));
@@ -446,6 +442,7 @@ app.patch('/sensores/:id', async (req, res) => {
   }
 });
 
+// Elimina el sensor (no vuelve a darse de alta solo)
 app.delete('/sensores/:id', async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id)) return res.status(400).json({ ok: false, mensaje: 'Identificador invalido.' });
@@ -456,7 +453,7 @@ app.delete('/sensores/:id', async (req, res) => {
     const r = await pool.query('DELETE FROM sensores WHERE id = $1 RETURNING vivienda_id, sensor_id, nombre', [id]);
     if (r.rowCount === 0) return res.status(404).json({ ok: false, mensaje: 'Sensor no encontrado.' });
     const f = r.rows[0];
-    // valor_anterior guarda el sensor_id: evita que se vuelva a registrar solo; solo un alta manual lo revive.
+
     await registrarAccion(f.vivienda_id, 'sensor_eliminado', f.sensor_id, f.nombre, quien(req));
     return res.json({ ok: true, mensaje: 'Sensor eliminado.' });
   } catch (e) {
@@ -464,10 +461,10 @@ app.delete('/sensores/:id', async (req, res) => {
   }
 });
 
-// Crea el estado con valores por omision la primera vez que se consulta, asi una vivienda nueva no necesita alta previa.
 const COLUMNAS_ESTADO =
   'vivienda_id, armado, modo_silencioso, actuador_activo, alarma_activa, alarma_motivo, alarma_sensor, actualizado_en';
 
+//estado de la vivienda; se crea con valores por omision la primera vez
 async function obtenerEstado(viviendaId) {
   const r = await pool.query(
     `INSERT INTO estado_vivienda (vivienda_id)
@@ -486,11 +483,11 @@ function describirMotivo(variable, zona) {
   return `Actividad detectada${lugar}`;
 }
 
-// Web Push. Las claves VAPID vienen de VAPID_PUBLIC_KEY y VAPID_PRIVATE_KEY;
-// si faltan se generan una vez y se guardan en la base de datos.
+// web Push: claves VAPID del entorno o generadas y guardadas en la base
 let claveVapidPublica = '';
 let pushListo = false;
 
+//Carga o genera las claves VAPID
 async function iniciarPush() {
   try {
     let publica = process.env.VAPID_PUBLIC_KEY;
@@ -512,7 +509,7 @@ async function iniciarPush() {
         console.log('Claves VAPID generadas y guardadas.');
       }
     }
-    // Apple exige un contacto valido (mailto: o https:)
+
     const contacto = process.env.VAPID_SUBJECT || 'mailto:alarma@example.com';
     webpush.setVapidDetails(contacto, publica, privada);
     claveVapidPublica = publica;
@@ -523,6 +520,7 @@ async function iniciarPush() {
   }
 }
 
+// Envia un aviso a una suscripcion; borra las que ya no existen
 async function enviarPush(sub, carga) {
   try {
     await webpush.sendNotification(
@@ -532,7 +530,7 @@ async function enviarPush(sub, carga) {
     );
     return true;
   } catch (e) {
-    // 404 y 410: la suscripcion ya no existe (app desinstalada o permiso retirado)
+
     if (e.statusCode === 404 || e.statusCode === 410) {
       await pool.query('DELETE FROM suscripciones_push WHERE endpoint = $1', [sub.endpoint]).catch(() => {});
       console.log('Suscripcion push caducada eliminada.');
@@ -543,8 +541,7 @@ async function enviarPush(sub, carga) {
   }
 }
 
-// Mide la entrega: cada aviso lleva un id que el service worker confirma en
-// POST /push/recibido; el tiempo se calcula con el reloj del servidor.
+//mide la entrega: el service worker confirma en /push/recibido
 const pushEnviados = new Map();
 function recordarEnvio(id, viviendaId, destinos) {
   pushEnviados.set(id, { t0: Date.now(), vivienda: viviendaId, destinos, recibidos: 0 });
@@ -553,9 +550,10 @@ function recordarEnvio(id, viviendaId, destinos) {
   }
 }
 
+// envia el aviso a todos los dispositivos suscritos de la vivienda
 async function notificarPush(viviendaId, titulo, mensaje, etiqueta, extra = {}) {
   if (!pushListo) return;
-  // Solo reciben el aviso los miembros actuales (o dispositivos suscritos antes de las cuentas).
+
   const r = await pool.query(
     `SELECT endpoint, p256dh, auth FROM suscripciones_push
       WHERE vivienda_id = $1
@@ -568,13 +566,11 @@ async function notificarPush(viviendaId, titulo, mensaje, etiqueta, extra = {}) 
   recordarEnvio(idAviso, viviendaId, r.rows.length);
   const t0 = Date.now();
   const resultados = await Promise.all(r.rows.map((s) => enviarPush(s, carga)));
-  // Mide cuanto tarda Apple o Google en aceptar el aviso, para ubicar retrasos.
+
   console.log(`Push ${idAviso} enviado a ${resultados.filter(Boolean).length} de ${r.rows.length} dispositivo(s); el servicio de push lo acepto en ${Date.now() - t0} ms.`);
 }
 
-// El service worker avisa aqui cuando el telefono recibe un aviso. No requiere
-// sesion (el worker puede correr con la app cerrada), pero solo acepta
-// identificadores que este servidor emitio hace menos de 10 minutos.
+//El telefono confirma que recibio el aviso (solo ids emitidos hace menos de 10 min)
 app.post('/push/recibido', (req, res) => {
   const id = String((req.body && req.body.id) || '');
   const e = /^[0-9a-f]{12}$/.test(id) ? pushEnviados.get(id) : null;
@@ -585,7 +581,7 @@ app.post('/push/recibido', (req, res) => {
   res.status(204).end();
 });
 
-// No se espera el resultado: si el servicio de avisos falla o tarda, la alarma no se ve afectada.
+// No se espera el resultado: si falla el aviso, la alarma no se afecta
 function notificar(viviendaId, titulo, mensaje, prioridad = 5, etiquetas = ['rotating_light']) {
   notificarPush(viviendaId, titulo, mensaje, 'alarma').catch((e) => console.error('Push:', e.message));
   if (!NTFY_TOPIC) return;
@@ -602,12 +598,13 @@ function notificar(viviendaId, titulo, mensaje, prioridad = 5, etiquetas = ['rot
     .catch((e) => console.error('No se pudo enviar la notificacion ntfy:', e.message));
 }
 
-const UMBRAL_CONCENTRADOR_MS = 90000;   // sin consultas durante este tiempo se considera desconectado
-const UMBRAL_NODO_S = 120;              // el nodo emite latido cada 30 s; 4 perdidos se consideran sin senal
+//sin consultas durante este tiempo, el concentrador se da por desconectado
+const UMBRAL_CONCENTRADOR_MS = 90000;
+// el nodo manda latido cada 30 s; 4 perdidos = sin senal
+const UMBRAL_NODO_S = 120;
 const ultimoRegistroConcentrador = new Map();
 
-// El concentrador consulta /estado cada 2 s; se anota como maximo una vez cada
-// 20 s para no escribir en la base en cada consulta.
+//Anota que el concentrador esta vivo (maximo una vez cada 20 s)
 function marcarConcentrador(viviendaId) {
   const ahora = Date.now();
   if (ahora - (ultimoRegistroConcentrador.get(viviendaId) || 0) < 20000) return;
@@ -616,8 +613,7 @@ function marcarConcentrador(viviendaId) {
     .catch((e) => console.error('No se pudo anotar al concentrador:', e.message));
 }
 
-// El concentrador reporta por lotes los nodos que escucha y los sensores que declara.
-// No inserta mediciones, para no llenar el historial de lecturas repetidas.
+// El concentrador reporta por lotes sus nodos y sensores; no guarda mediciones
 app.post('/nodos/latido', async (req, res) => {
   const disp = await autenticarDispositivo(req).catch(() => null);
   if (!disp) return rechazarDispositivo(res);
@@ -651,8 +647,7 @@ app.post('/nodos/latido', async (req, res) => {
   }
 });
 
-// Cada 30 s revisa concentradores y nodos que dejaron de comunicarse y avisa una vez por interrupcion.
-// Un nodo solo se da por perdido si el concentrador sigue conectado; si el concentrador cayo, el silencio es consecuencia.
+//cada 30 s avisa una vez por cada concentrador o nodo que dejo de comunicarse
 async function vigilarDispositivos() {
   try {
     const hubs = await pool.query(
@@ -680,6 +675,7 @@ async function vigilarDispositivos() {
   }
 }
 
+// bitacora: quien hizo que y cuando
 async function registrarAccion(viviendaId, accion, anterior, nuevo, usuario) {
   await pool.query(
     `INSERT INTO acciones (vivienda_id, accion, valor_anterior, valor_nuevo, usuario)
@@ -688,17 +684,17 @@ async function registrarAccion(viviendaId, accion, anterior, nuevo, usuario) {
   );
 }
 
-// El concentrador solo obedece al servidor en la salida audible (actuador_activo), asi que una alarma de camara enciende esa salida.
-// Un temporizador la apaga; si el servidor se reinicia, recuperarAlarmasCamara apaga las marcadas con alarma_sensor = 'camara'.
-const sirenasCamara = new Map();   // viviendaId -> { temporizador, encendioSalida }
+//Alarmas de camara: el concentrador solo obedece a actuador_activo, asi que se enciende esa salida
+const sirenasCamara = new Map();
 
+// Alarma por deteccion de la camara: suena un rato y se apaga con temporizador
 async function activarAlarmaCamara(viviendaId, texto, segundos) {
   const previo = await obtenerEstado(viviendaId);
   if (!previo.armado) return { avisado: false, nota: 'sistema desarmado' };
   if (previo.alarma_activa) return { avisado: false, nota: 'ya habia una alarma activa' };
 
   if (previo.modo_silencioso) {
-    // Igual que con un sensor: se registra y se avisa, pero no suena
+
     await registrarAccion(viviendaId, 'alarma_silenciosa', false, true, 'camara');
     notificar(viviendaId, 'Alarma en modo silencioso', `${texto}. La sirena no sono.`, 4, ['warning']);
     camara.solicitarFotoAlarma(viviendaId, texto, null);
@@ -728,8 +724,7 @@ async function activarAlarmaCamara(viviendaId, texto, segundos) {
   return { avisado: true, nota: null };
 }
 
-// Fin por tiempo: apaga la salida y cierra la alarma de la camara en una sola
-// sentencia, para que no quede la sirena apagada con la alarma aun marcada.
+//apaga salida y alarma en una sola sentencia para que no queden inconsistentes
 async function terminarAlarmaCamara(viviendaId) {
   const s = sirenasCamara.get(viviendaId);
   if (!s) return;
@@ -752,7 +747,7 @@ async function terminarAlarmaCamara(viviendaId) {
   if (eraDeCamara) await registrarAccion(viviendaId, 'alarma_terminada', true, false, 'camara');
 }
 
-// Al arrancar: sin temporizador, una alarma de camara que seguia sonando tras un reinicio se apaga.
+// al arrancar, apaga las alarmas de camara que seguian sonando
 async function recuperarAlarmasCamara() {
   const r = await pool.query(
     `UPDATE estado_vivienda SET alarma_activa = false, alarma_motivo = NULL, alarma_sensor = NULL, actuador_activo = false, actualizado_en = NOW()
@@ -763,9 +758,10 @@ async function recuperarAlarmasCamara() {
   }
 }
 
+//Estado actual: lo consulta el concentrador y la app
 app.get('/estado', async (req, res) => {
   try {
-    // El concentrador consulta con su token; la aplicacion, con su sesion
+
     if (req.header('X-Device-Token')) {
       const disp = await autenticarDispositivo(req).catch(() => null);
       if (!disp) return rechazarDispositivo(res);
@@ -788,7 +784,7 @@ app.get('/estado', async (req, res) => {
   }
 });
 
-// Acepta cambios parciales: lo que no venga en la peticion no se modifica.
+// Cambios parciales (armar, silencio, salida): lo que no llega no se modifica
 app.post('/estado', async (req, res) => {
   const { vivienda_id, armado, modo_silencioso, actuador_activo, alarma_activa } = req.body || {};
   const usuario = quien(req);
@@ -805,7 +801,7 @@ app.post('/estado', async (req, res) => {
       errores.push(`El campo "${nombre}" debe ser true o false.`);
     }
   }
-  // Una alarma solo la dispara un sensor. Desde la aplicacion unicamente se apaga.
+
   if (alarma_activa === true) {
     errores.push('La alarma solo puede activarla un sensor. Desde la aplicacion unicamente puede apagarse (alarma_activa: false).');
   }
@@ -822,10 +818,9 @@ app.post('/estado', async (req, res) => {
     const nuevoArmado = armado !== undefined ? armado : previo.armado;
     const nuevoSilencio = modo_silencioso !== undefined ? modo_silencioso : previo.modo_silencioso;
     let nuevoActuador = actuador_activo !== undefined ? actuador_activo : previo.actuador_activo;
-    // Desarmar el sistema tambien apaga la alarma que estuviera sonando
+
     const nuevaAlarma = (alarma_activa === false || nuevoArmado === false) ? false : previo.alarma_activa;
 
-    // Si la que suena es una alarma de la camara, apagarla (o desarmar) tambien apaga la salida que ella encendio
     let apagoSalidaCamara = false;
     const deCamara = sirenasCamara.get(vivienda_id);
     if (deCamara && nuevaAlarma === false) {
@@ -849,7 +844,6 @@ app.post('/estado', async (req, res) => {
       [vivienda_id, nuevoArmado, nuevoSilencio, nuevoActuador, nuevaAlarma]
     );
 
-    // Solo se registran los cambios reales, no las confirmaciones del mismo valor
     if (armado !== undefined && armado !== previo.armado) {
       await registrarAccion(vivienda_id, armado ? 'armar' : 'desarmar', previo.armado, armado, usuario);
     }
@@ -873,15 +867,14 @@ app.post('/estado', async (req, res) => {
   }
 });
 
-// Con silenciosa = true se registra y se notifica sin marcar alarma activa (no hay sirena que apagar).
-// Si el sistema ya no esta armado no se marca, pero se responde bien para que el nodo no reintente sin fin.
+//el concentrador avisa que la alarma suena o se apago
 app.post('/alarma', async (req, res) => {
   const disp = await autenticarDispositivo(req).catch(() => null);
   if (!disp) return rechazarDispositivo(res);
   const vivienda_id = disp.viviendaId;
 
   const { activa, nodo_id, motivo, zona, silenciosa, sensor_id } = req.body || {};
-  // Retraso del concentrador desde que detecto el evento, para separar su demora de la del servidor o el telefono.
+
   const retrasoHub = Number((req.body || {}).retraso_ms);
   if (activa === true && Number.isFinite(retrasoHub)) {
     console.log(`Alarma recibida: el concentrador tardo ${Math.round(retrasoHub)} ms en avisar desde que detecto el evento.`);
@@ -906,6 +899,7 @@ app.post('/alarma', async (req, res) => {
       return res.json({ ok: true, aplicada: false, mensaje: 'El sistema no esta armado. No se marco la alarma.', ...previo });
     }
 
+    // modo silencioso: se registra y se notifica, pero no suena
     if (activa && silenciosa === true) {
       await registrarAccion(vivienda_id, 'alarma_silenciosa', false, true, nodo_id || 'dispositivo');
       notificar(vivienda_id, 'Alarma en modo silencioso', `${texto}. La sirena no sono.`, 4, ['warning']);
@@ -938,7 +932,7 @@ app.post('/alarma', async (req, res) => {
   }
 });
 
-// Solo con MODO_PRUEBAS=true. "que": "mediciones", "acciones" o "todo" (por omision); no borra el estado ni la configuracion.
+//Solo con MODO_PRUEBAS=true: borra mediciones o acciones
 app.post('/limpiar', async (req, res) => {
   if (!MODO_PRUEBAS) {
     return res.status(403).json({
@@ -991,7 +985,7 @@ app.get('/acciones', async (req, res) => {
   }
 });
 
-// Los endpoints /comando se conservan para el firmware de la prueba de concepto; usan la misma tabla de estado.
+// Ruta heredada: la conserva el firmware de la prueba de concepto
 app.get('/comando', async (req, res) => {
   try {
     let viviendaId;
@@ -1048,11 +1042,13 @@ app.get('/push/clave', (_req, res) => {
   res.json({ ok: true, clave: claveVapidPublica });
 });
 
+//valida el formato de la suscripcion push
 function suscripcionValida(s) {
   return s && typeof s.endpoint === 'string' && /^https:\/\//.test(s.endpoint) && s.endpoint.length < 1000 &&
     s.keys && typeof s.keys.p256dh === 'string' && typeof s.keys.auth === 'string';
 }
 
+// guarda la suscripcion push del telefono
 app.post('/push/suscribir', async (req, res) => {
   const { vivienda_id, suscripcion } = req.body || {};
   if (!vivienda_id || !suscripcionValida(suscripcion)) {
@@ -1109,11 +1105,11 @@ auth.montarRutas(app, {
     }
   }
 });
-// Segundo aviso de una alarma: reemplaza la notificacion (misma etiqueta) con la foto de la camara.
-// En iPhone la imagen no se muestra, pero el texto y el enlace a la app si llegan.
+
+//Segundo aviso: reemplaza la notificacion con la foto de la camara
 function notificarFoto(viviendaId, fotoId, firma, tarea) {
   const imagen = { imagen: `/fotos/${fotoId}/imagen?t=${firma}` };
-  // Foto por una deteccion de la camara (persona o movimiento): no es una alarma
+
   if (tarea && tarea.usuario === 'evento') {
     return notificarPush(viviendaId, 'Camara: foto del evento', `${tarea.motivo || 'La camara detecto actividad'}.`, 'evento', imagen);
   }
@@ -1124,7 +1120,8 @@ camara.montarRutas(app, { notificar, registrarAccion, notificarFoto });
 eventosCamara.montarRutas(app);
 
 app.use(express.static(path.join(__dirname, 'publico'), {
-  // El service worker no debe quedar en cache para que las actualizaciones lleguen
+
+  // El service worker no se cachea para que lleguen las actualizaciones
   setHeaders: (res, ruta) => { if (ruta.endsWith('sw.js')) res.setHeader('Cache-Control', 'no-cache'); }
 }));
 
@@ -1136,7 +1133,7 @@ app.use((req, res) => {
   res.status(404).json({ ok: false, mensaje: `Ruta no encontrada: ${req.method} ${req.originalUrl}` });
 });
 
-// Errores que Express no atrapa (JSON mal formado o demasiado grande); evita una pagina HTML con la pila.
+//errores que Express no atrapa (JSON malo o muy grande), sin mostrar la pila
 app.use((err, _req, res, _next) => {
   if (err && err.type === 'entity.parse.failed') {
     return res.status(400).json({ ok: false, mensaje: 'El cuerpo de la peticion no es un JSON valido.' });
@@ -1148,7 +1145,7 @@ app.use((err, _req, res, _next) => {
   return res.status(500).json({ ok: false, mensaje: 'Error interno del servidor.' });
 });
 
-// Registra en viviendas las que existian como texto (p. ej. "casa-001"); la primera cuenta que se registre las hereda.
+// registra las viviendas que existian solo como texto; la primera cuenta las hereda
 async function migrarViviendas() {
   const r = await pool.query(
     `INSERT INTO viviendas (id, nombre)
@@ -1160,6 +1157,7 @@ async function migrarViviendas() {
   if (r.rowCount) console.log(`Viviendas migradas desde los datos existentes: ${r.rowCount}`);
 }
 
+//Arranque en orden: migraciones, push, camara y, al final, escuchar
 inicializarEsquema()
   .then(migrarViviendas)
   .then(migrarSensoresAntiguos)
@@ -1168,11 +1166,12 @@ inicializarEsquema()
   .then(recuperarAlarmasCamara)
   .then(() => eventosCamara.iniciar({ notificar, solicitarFoto: camara.solicitarFotoAlarma, activarAlarma: activarAlarmaCamara }))
   .then(() => {
+    // Revisa dispositivos caidos cada 30 s
     setInterval(vigilarDispositivos, 30000).unref();
     app.listen(PUERTO, () => {
       console.log(`Backend escuchando en el puerto ${PUERTO}`);
-      // El agente de la camara habla con este mismo servidor por 127.0.0.1, asi que arranca cuando ya escucha
-      // Sin CAMARA_TOKEN usa el token interno de este proceso: sirve aunque la vivienda tenga token propio
+
+      //el agente de la camara habla con este mismo servidor por 127.0.0.1
       camaraRtsp.iniciar({ ...camaraRtsp.leerConfig(), token: process.env.CAMARA_TOKEN || auth.tokenInterno() });
     });
   })

@@ -1,21 +1,11 @@
-// Migraciones versionadas de la base de datos.
-//
-// Cada cambio al esquema es un archivo migraciones/NNN_nombre.sql. Al arrancar, el servidor aplica en orden las que
-// aun no estan registradas en la tabla schema_migraciones. Garantias:
-//   - Cada migracion corre dentro de UNA transaccion: si falla, no queda a medias (ROLLBACK) y el servidor no arranca.
-//   - Se guarda la huella SHA-256 de cada archivo aplicado; si alguien lo edita despues, se detecta y se aborta
-//     (los cambios van en una migracion nueva, nunca reescribiendo una vieja).
-//   - Un bloqueo asesor evita que dos instancias migren a la vez.
-//   - Una base creada antes de este sistema (que usaba schema.sql idempotente) queda adoptada: la 001 es ese mismo
-//     esquema, se re-aplica sin efecto y queda registrada como linea base.
-
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
 const DIR_POR_OMISION = path.join(__dirname, 'migraciones');
-const LLAVE_BLOQUEO = 727001;   // numero arbitrario y fijo para pg_advisory_lock
+const LLAVE_BLOQUEO = 727001;
 
+// Lee los NNN_nombre.sql, calcula su checksum y rechaza versiones repetidas
 function leerMigraciones(dir) {
   const archivos = fs.readdirSync(dir).filter((f) => /^\d{3,}_[a-z0-9_]+\.sql$/i.test(f)).sort();
   const vistas = new Set();
@@ -29,7 +19,7 @@ function leerMigraciones(dir) {
   });
 }
 
-// pool: un Pool de pg (o algo con connect()). Devuelve las versiones aplicadas en esta llamada.
+//aplica las pendientes cada una en su transaccion; el bloqueo evita que dos instancias migren a la vez
 async function migrar(pool, { dir = DIR_POR_OMISION, log = console.log } = {}) {
   const migraciones = leerMigraciones(dir);
   const cliente = await pool.connect();
@@ -48,7 +38,6 @@ async function migrar(pool, { dir = DIR_POR_OMISION, log = console.log } = {}) {
     const previas = new Map((await cliente.query('SELECT version, nombre, checksum FROM schema_migraciones')).rows
       .map((f) => [f.version, f]));
 
-    // Una base mas nueva que este codigo (por ejemplo tras volver a una version vieja) no se toca.
     const conocidas = new Set(migraciones.map((m) => m.version));
     for (const v of previas.keys()) {
       if (!conocidas.has(v)) throw new Error(`La base tiene la migracion ${v}, que este codigo no conoce. No se arranca para no dañarla.`);
@@ -57,6 +46,7 @@ async function migrar(pool, { dir = DIR_POR_OMISION, log = console.log } = {}) {
     for (const m of migraciones) {
       const ya = previas.get(m.version);
       if (ya) {
+        // una migracion ya aplicada no se edita: los cambios van en una nueva
         if (ya.checksum !== m.checksum) {
           throw new Error(`La migracion ${m.archivo} ya estaba aplicada pero su contenido cambio. Los cambios van en una migracion nueva.`);
         }

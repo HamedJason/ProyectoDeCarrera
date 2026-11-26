@@ -23,7 +23,8 @@ Jason A. Hamed Valdez - 1290897
 |---|---|---|
 | Controlador principal | ESP32 DevKit V1 | 1 |
 | Nodos inalámbricos | ESP32-C3 SuperMini | 8 |
-| Cámara | ESP32-S3 CAM con sensor OV5640 | 1 |
+| Cámara | Mercusys MC210 (RTSP / ONVIF) | 1 |
+| Puente de la cámara | ESP32-S3 con WireGuard hacia el VPS | 1 |
 | Sensores de apertura | MC-38 con cable | 10 |
 | Interruptores reed | MKA-0710 | 10 |
 | Sensores de movimiento | PIR AM312 | 4 |
@@ -59,15 +60,17 @@ App móvil  ->  POST /comando  ->  Backend  ->  GET /comando (el ESP32 consulta)
 ProyectoDeCarrera/
 ├── firmware/nodo_sensor/nodo_sensor.ino   Firmware del concentrador (con cola_flash.h)
 ├── firmware/nodo_c3/nodo_c3.ino           Firmware de los nodos sensores
+├── firmware/puente_camara_s3/             Puente WireGuard de la cámara (ESP32-S3) y scripts del VPS
+├── frontend-web/                          Frontend Vue 3 (se compila a backend/publico con npm run build)
 ├── backend/
 │   ├── server.js                          API REST
 │   ├── db.js                              Conexión a PostgreSQL
 │   ├── migraciones.js                     Ejecutor de migraciones versionadas
 │   ├── migraciones/NNN_nombre.sql         Un cambio de esquema por archivo, en orden
 │   ├── consultas.sql                      Consultas de recuperación
-│   ├── publico/index.html                 Frontend: solo el marcado
-│   ├── publico/css/estilos.css            Frontend: estilos
-│   ├── publico/js/app_*.js                Frontend: un archivo por área (sesión, sensores, cámara, avisos...)
+│   ├── auth.js                            Cuentas, sesiones y permisos
+│   ├── camara*.js, eventos_camara.js      Cámara: fotos, vista en vivo y detección (ONVIF en onvif/)
+│   ├── publico/                           Frontend ya compilado (lo sirve Express)
 │   └── .env.example                       Plantilla de variables de entorno
 ├── deploy/
 │   ├── docker-compose.yml                 Base de datos, backend y servidor web

@@ -1,14 +1,9 @@
-// Marca de tiempo real de un evento. El concentrador (ESP32) no tiene reloj de tiempo real: sincroniza la hora por
-// NTP cuando hay Internet. Un evento que espera en su cola offline debe conservar CUANDO ocurrio, no cuando llego.
-// El servidor no se fia ciegamente del reloj del dispositivo: una hora imposible (futuro o demasiado vieja) se descarta
-// y se usa la de llegada, dejando constancia en origen_tiempo.
-
 const MAX_ANTIGUEDAD_S = (Number(process.env.TIEMPO_MAX_ANTIGUEDAD_DIAS) || 30) * 86400;
-const MAX_ADELANTO_S = 300;   // tolerancia a un reloj ligeramente adelantado
+// Tolerancia a un reloj ligeramente adelantado
+const MAX_ADELANTO_S = 300;
 const ORIGENES_VALIDOS = ['dispositivo', 'reconstruido'];
 
-// cuerpo: { ocurrido_unix?: segundos Unix, origen_tiempo?: 'dispositivo' | 'reconstruido' }
-// Devuelve { fecha: Date | null, origen, nota } ; fecha null = usar la hora de llegada del servidor.
+//hora real del evento si es creible; si no, fecha null = usar la hora de llegada
 function resolverMarcaDeTiempo(cuerpo, ahoraMs = Date.now()) {
   const crudo = cuerpo && cuerpo.ocurrido_unix;
   if (crudo === undefined || crudo === null || crudo === '' || crudo === 0) {

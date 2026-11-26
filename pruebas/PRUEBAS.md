@@ -36,13 +36,11 @@ Antes de tocar placas, el servidor se puede probar solo con `simular.js`.
 - Apaga el C3 y espera ~2 min: debe llegar el aviso "Un nodo dejo de responder".
 - Apaga el hub y espera ~3 min: debe llegar "Concentrador sin conexion".
 
-## 3. Camara (camara_ov5640.ino)
+## 3. Camara (MC210 por el puente WireGuard)
 
-- Descomenta tu placa, activa PSRAM, pon Wi-Fi, URL y token.
-- Serial: `Sensor detectado, PID 0x5640 (OV5640)`. Si dice "no es un OV5640" o falla el inicio, revisa pines y el cable plano.
+- Primero el tunel: `bash firmware/puente_camara_s3/vps/verificar_puente.sh` (ver `backend/onvif/README.md`).
 - En la app: "Tomar foto" -> la foto aparece en la galeria en pocos segundos.
-- "Ver en vivo" -> video unos segundos. Si va a saltos, baja `TAMANO_VIVO` a QVGA.
-- Imagen de cabeza: `VOLTEAR_VERTICAL = true`. Imagen borrosa: gira la lente (enfoque manual).
+- "Ver en vivo" -> video unos segundos; se corta solo a los 5 min o sin espectadores.
 - Alarma real: la camara toma 3 fotos sola. La alarma debe sonar aunque la camara este desconectada.
 
 ## 4. Notificaciones lentas: como leer el log

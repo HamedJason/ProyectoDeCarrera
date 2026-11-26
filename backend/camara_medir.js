@@ -1,20 +1,11 @@
-#!/usr/bin/env node
-// Mide cuantos cuadros por segundo da de verdad el flujo de la camara por el tunel, con el mismo ffmpeg y
-// parametros que la vista en vivo pero sin enviar nada al servidor; sirve para elegir CAMARA_VIVO_FPS.
-// Uso (en el VPS, dentro del contenedor): docker exec alarma_backend node camara_medir.js [segundos] [stream] [ancho]
-// (por omision 10 s, stream2 y ancho 640). Mide primero el maximo del flujo sin limite y luego cada fps.
-// No conviene correrlo con una vista en vivo abierta.
-
+// Herramienta manual: mide cuantos fps y cuanto caudal aguanta el tunel hacia la camara
 const { spawn } = require('child_process');
 const { leerConfig, entradaRtsp, alcanzable } = require('./camara_rtsp');
 
 const SOI = Buffer.from([0xff, 0xd8]);
 const EOI = Buffer.from([0xff, 0xd9]);
 
-/**
- * Una prueba: ffmpeg durante "segundos" (sin contar la conexion), con el limite de fps indicado
- * (fps = 0: sin limite, para ver lo que da el flujo). Devuelve las cifras medidas.
- */
+//una prueba con ffmpeg durante N segundos y un limite de fps
 function medirUna(cfg, { fps = 0, segundos = 10, ruta = cfg.rutaVivo, ancho = cfg.vivoAncho, entrada = null } = {}) {
   return new Promise((resolver) => {
     const filtro = `${fps > 0 ? `fps=${fps},` : ''}scale=${ancho}:-2`;
@@ -39,7 +30,7 @@ function medirUna(cfg, { fps = 0, segundos = 10, ruta = cfg.rutaVivo, ancho = cf
       if (!r.cuadros) r.error = (err.trim().split('\n').pop() || 'ffmpeg no entrego ningun cuadro').replace(new RegExp(cfg.clave.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'), '***');
       resolver(r);
     };
-    // El tiempo cuenta desde el primer cuadro: conectarse a la camara tarda y no es parte del caudal
+
     let reloj = setTimeout(() => p.kill('SIGKILL'), (segundos + 25) * 1000);
     p.stderr.on('data', (d) => { if (err.length < 20000) err += d; });
     p.stdout.on('data', (d) => {
@@ -68,11 +59,7 @@ function medirUna(cfg, { fps = 0, segundos = 10, ruta = cfg.rutaVivo, ancho = cf
   });
 }
 
-/**
- * Mide lo que de verdad cruza el tunel: el video de la camara SIN decodificar (-c copy), contando los bytes
- * que llegan cada segundo. Con movimiento el bitrate sube y es ahi donde el tunel se satura y se traba.
- * Devuelve el promedio, el mejor y el peor segundo (kbit/s) y cuantos segundos no llego nada.
- */
+// mide el caudal real del video sin decodificar (-c copy)
 function medirOrigen(cfg, { segundos = 15, ruta = cfg.rutaVivo, entrada = null } = {}) {
   return new Promise((resolver) => {
     const entradaArgs = entrada ? entrada(ruta) : entradaRtsp(cfg, ruta);
@@ -103,7 +90,7 @@ function medirOrigen(cfg, { segundos = 15, ruta = cfg.rutaVivo, entrada = null }
   });
 }
 
-/** Elige el valor mas alto probado que se cumple de verdad y con margen para el caudal. */
+//Elige el valor mas alto que se cumple de verdad con margen
 function recomendar(pruebas, maxKBs = 600) {
   const buenas = pruebas.filter((x) => x.fps > 0 && x.cuadros > 2 && x.fpsReales >= x.fps * 0.9 && x.fpsReales <= x.fps * 1.15 && x.sobreLimite === 0 && x.kbPorSegundo <= maxKBs);
   return buenas.length ? buenas[buenas.length - 1].fps : null;
@@ -131,7 +118,6 @@ async function principal() {
   console.log(`Flujo sin limite: ${base.origen || '(sin datos del flujo)'}; llegan ${base.fpsReales.toFixed(1)} cuadros/s por el tunel, ` +
     `${base.kbPorCuadro.toFixed(1)} KB por cuadro (maximo ${(base.maxBytes / 1024).toFixed(1)} KB).\n`);
 
-  // Pedir mas fps de los que llegan solo duplica cuadros: no se prueba
   const objetivos = [4, 8, 10, 12, 15, 20, 25].filter((f) => f <= Math.floor(base.fpsReales));
   console.log('Objetivo | Reales | KB/cuadro | KB/s al telefono | Cuadros sobre el limite');
   console.log('---------+--------+-----------+------------------+------------------------');

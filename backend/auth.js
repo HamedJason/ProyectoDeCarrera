@@ -1,7 +1,4 @@
-// Cuentas, sesiones y autenticacion de dispositivos.
-// Personas: cookie HttpOnly con id aleatorio (solo se guarda su SHA-256) y membresia por vivienda.
-// Dispositivos: X-Device-Token propio de cada vivienda (solo su resumen); el DEVICE_TOKEN global solo vale si la vivienda no tiene uno.
-
+// Cuentas, sesiones y permisos: login con cookie para la app, token para el concentrador
 const crypto = require('crypto');
 const { promisify } = require('util');
 const { pool } = require('./db');
@@ -15,20 +12,21 @@ const REGISTRO_ABIERTO = String(process.env.REGISTRO_ABIERTO || '').toLowerCase(
 const DEVICE_TOKEN = process.env.DEVICE_TOKEN || '';
 const MAX_VIVIENDAS_POR_USUARIO = 10;
 
-// Token interno generado al arrancar y solo en memoria: lo usa el agente de la camara
-// (dentro de este servidor) por 127.0.0.1, sin necesitar el token de la vivienda.
+//token solo en memoria, para el agente de camara que llama a este mismo servidor por 127.0.0.1
 const TOKEN_INTERNO = crypto.randomBytes(32).toString('hex');
 const esLoopback = (req) => ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket && req.socket.remoteAddress);
 
 const sha256 = (t) => crypto.createHash('sha256').update(String(t)).digest('hex');
 const aleatorio = (n) => crypto.randomBytes(n).toString('base64url');
 
+// compara en tiempo constante para no filtrar nada por el tiempo de respuesta
 function igualesSeguro(a, b) {
   const x = Buffer.from(String(a));
   const y = Buffer.from(String(b));
   return x.length === y.length && crypto.timingSafeEqual(x, y);
 }
 
+//Guarda la clave con scrypt y sal aleatoria (nunca en claro)
 async function hashClave(clave) {
   const sal = crypto.randomBytes(16);
   const N = 16384;
@@ -46,7 +44,7 @@ async function verificarClave(clave, guardado) {
   return crypto.timingSafeEqual(llave, esperado);
 }
 
-// Para que "correo inexistente" tarde lo mismo que "contrasena incorrecta"
+// Para que "correo inexistente" tarde lo mismo que "clave incorrecta"
 let hashFalso = null;
 async function gastarTiempo(clave) {
   if (!hashFalso) hashFalso = await hashClave('sin-usuario');
@@ -62,6 +60,7 @@ function leerCookies(req) {
   return salida;
 }
 
+//cookie HttpOnly y SameSite=Lax; Secure cuando va por HTTPS
 function ponerCookie(req, res, valor, maxAgeSeg) {
   const atributos = [`${COOKIE}=${encodeURIComponent(valor)}`, 'Path=/', 'HttpOnly', 'SameSite=Lax', `Max-Age=${maxAgeSeg}`];
   if (req.secure) atributos.push('Secure');
@@ -78,8 +77,8 @@ function limpiarTexto(v, max) {
   return t === '' ? null : t;
 }
 
-// En memoria: basta para un servidor unico y se reinicia con el servicio.
-const intentos = new Map();   // clave -> { n, hasta }
+// contador de fallos por correo e IP, en memoria (basta con un servidor unico)
+const intentos = new Map();
 function bloqueado(clave) {
   const f = intentos.get(clave);
   if (!f) return 0;
@@ -87,6 +86,7 @@ function bloqueado(clave) {
   if (f.hasta && f.hasta <= Date.now()) intentos.delete(clave);
   return 0;
 }
+//Al llegar al maximo de fallos dentro de la ventana, bloquea esa clave por la ventana
 function registrarFallo(clave, maximo, ventanaMs) {
   const f = intentos.get(clave) || { n: 0, desde: Date.now(), hasta: 0 };
   if (Date.now() - f.desde > ventanaMs) { f.n = 0; f.desde = Date.now(); }
@@ -99,6 +99,7 @@ setInterval(() => {
   for (const [k, f] of intentos) if ((f.hasta && f.hasta < ahora) || ahora - f.desde > 3600000) intentos.delete(k);
 }, 600000).unref();
 
+// Guarda solo el hash del id; la cookie lleva el original. Maximo 10 sesiones por usuario
 async function crearSesion(req, res, usuarioId) {
   const id = aleatorio(32);
   await pool.query(
@@ -106,7 +107,7 @@ async function crearSesion(req, res, usuarioId) {
      VALUES ($1, $2, NOW() + ($3 || ' days')::interval, $4)`,
     [sha256(id), usuarioId, String(DIAS_SESION), String(req.get('user-agent') || '').slice(0, 200)]
   );
-  // Maximo 10 sesiones por usuario: se descartan las mas antiguas
+
   await pool.query(
     `DELETE FROM sesiones WHERE usuario_id = $1 AND id_hash NOT IN
        (SELECT id_hash FROM sesiones WHERE usuario_id = $1 ORDER BY creado_en DESC LIMIT 10)`,
@@ -116,7 +117,7 @@ async function crearSesion(req, res, usuarioId) {
   ponerCookie(req, res, id, DIAS_SESION * 86400);
 }
 
-// Deja a la persona en req.usuario si hay cookie valida; no rechaza nada por si mismo.
+//deja a la persona en req.usuario si la cookie es valida; no rechaza nada por si mismo
 async function cargarSesion(req, _res, next) {
   const id = leerCookies(req)[COOKIE];
   if (!id) return next();
@@ -131,7 +132,7 @@ async function cargarSesion(req, _res, next) {
       const f = r.rows[0];
       req.usuario = { id: f.id, email: f.email, nombre: f.nombre };
       req.sesionHash = f.id_hash;
-      // Sesion deslizante: se renueva cuando le queda menos de la mitad
+
       if (new Date(f.expira_en) - Date.now() < (DIAS_SESION * 86400000) / 2) {
         pool.query(`UPDATE sesiones SET expira_en = NOW() + ($2 || ' days')::interval WHERE id_hash = $1`,
                    [f.id_hash, String(DIAS_SESION)]).catch(() => {});
@@ -143,14 +144,14 @@ async function cargarSesion(req, _res, next) {
   next();
 }
 
-// Defensa CSRF: ademas de SameSite=Lax, rechaza cambios cuyo Origin no sea este servidor.
+// defensa CSRF: rechaza cambios cuyo Origin no sea este servidor
 function verificarOrigen(req, res, next) {
   if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next();
   if (req.header('X-Device-Token')) return next();
   const origen = req.get('origin');
   if (origen) {
     let host = '';
-    try { host = new URL(origen).host; } catch (e) { /* origen invalido */ }
+    try { host = new URL(origen).host; } catch (e) {  }
     if (host !== req.get('host')) {
       return res.status(403).json({ ok: false, mensaje: 'Origen no permitido.' });
     }
@@ -170,8 +171,7 @@ async function rolEn(usuarioId, viviendaId) {
   return r.rowCount ? r.rows[0].rol : null;
 }
 
-// Responde el error y devuelve false si la persona no es miembro. "No existe" y "no eres
-// miembro" dan la misma respuesta para no revelar que viviendas existen.
+//"No existe" y "no eres miembro" dan la misma respuesta para no revelar viviendas
 async function exigirMiembro(req, res, viviendaId, rolMinimo = 'miembro') {
   if (!req.usuario) {
     res.status(401).json({ ok: false, codigo: 'sin_sesion', mensaje: 'Inicia sesion para continuar.' });
@@ -194,8 +194,7 @@ function viviendaDeSolicitud(req) {
   return (req.query && req.query.vivienda_id) || (req.body && req.body.vivienda_id) || null;
 }
 
-// Devuelve { viviendaId, global } o null. Con el token global la vivienda sale de la peticion
-// y solo se acepta si no tiene token propio.
+// Devuelve { viviendaId, global } o null; con el token global la vivienda viene en la peticion
 async function autenticarDispositivo(req) {
   const token = req.header('X-Device-Token');
   if (!token) return null;
@@ -214,7 +213,7 @@ async function autenticarDispositivo(req) {
     const v = await pool.query('SELECT token_hash FROM viviendas WHERE id = $1', [id]);
     if (v.rowCount && v.rows[0].token_hash) return null;
     if (!v.rowCount) {
-      // Vivienda nueva que aparece por el token global: se registra sin duenos
+
       await pool.query(`INSERT INTO viviendas (id, nombre) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`, [id, nombreDesdeId(id)]);
     }
     return { viviendaId: id, global: true };
@@ -242,6 +241,7 @@ function idVivienda(nombre) {
 }
 
 const ALFABETO_CODIGO = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+//codigo de 8 caracteres sin los que se confunden (0/O, 1/I)
 function nuevoCodigo() {
   let s = '';
   const b = crypto.randomBytes(8);
@@ -251,12 +251,13 @@ function nuevoCodigo() {
 const normalizarCodigo = (c) => String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 const formatearCodigo = (c) => c.slice(0, 4) + '-' + c.slice(4);
 
-// Quien hizo la accion para la bitacora: el nombre de la persona o, en un dispositivo, el id de su nodo.
+// quien hizo la accion para la bitacora: la persona o el id del nodo
 function quien(req, respaldo) {
   if (req.usuario) return req.usuario.nombre;
   return respaldo || 'dispositivo';
 }
 
+//Registra las rutas de cuentas, viviendas e invitaciones
 function montarRutas(app, ganchos = {}) {
   const emailValido = (e) => typeof e === 'string' && e.length <= 120 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e);
 
@@ -264,7 +265,6 @@ function montarRutas(app, ganchos = {}) {
     return (await pool.query('SELECT 1 FROM usuarios LIMIT 1')).rowCount > 0;
   }
 
-  // Estado de registro, para que la pantalla de acceso sepa que mostrar
   app.get('/auth/estado', async (_req, res) => {
     try {
       const hay = await hayUsuarios();
@@ -274,6 +274,7 @@ function montarRutas(app, ganchos = {}) {
     }
   });
 
+  // La primera cuenta es libre; despues solo con codigo de invitacion o REGISTRO_ABIERTO=true
   app.post('/auth/registro', async (req, res) => {
     const { email, nombre, clave, codigo } = req.body || {};
     const errores = [];
@@ -290,7 +291,7 @@ function montarRutas(app, ganchos = {}) {
     const cliente = await pool.connect();
     try {
       await cliente.query('BEGIN');
-      // Evita que dos registros simultaneos sean "el primer usuario"
+
       await cliente.query('LOCK TABLE usuarios IN SHARE ROW EXCLUSIVE MODE');
       const hay = (await cliente.query('SELECT 1 FROM usuarios LIMIT 1')).rowCount > 0;
 
@@ -325,8 +326,7 @@ function montarRutas(app, ganchos = {}) {
       const usuario = u.rows[0];
 
       if (!hay) {
-        // Primer usuario: hereda las viviendas que ya existian sin duenos, por
-        // ejemplo la "casa-001" que usaba el prototipo antes de tener cuentas.
+
         await cliente.query(
           `INSERT INTO miembros (vivienda_id, usuario_id, rol)
            SELECT v.id, $1, 'propietario' FROM viviendas v
@@ -351,6 +351,7 @@ function montarRutas(app, ganchos = {}) {
     }
   });
 
+  //inicio de sesion; bloquea tras demasiados intentos por correo+IP y por IP
   app.post('/auth/entrar', async (req, res) => {
     const { email, clave } = req.body || {};
     if (!emailValido(email) || typeof clave !== 'string' || !clave || clave.length > 200) {
@@ -386,7 +387,7 @@ function montarRutas(app, ganchos = {}) {
   app.post('/auth/salir', async (req, res) => {
     try {
       if (req.sesionHash) await pool.query('DELETE FROM sesiones WHERE id_hash = $1', [req.sesionHash]);
-    } catch (e) { /* la cookie se borra de todos modos */ }
+    } catch (e) {  }
     ponerCookie(req, res, '', 0);
     res.json({ ok: true });
   });
@@ -420,7 +421,7 @@ function montarRutas(app, ganchos = {}) {
         return res.status(401).json({ ok: false, mensaje: 'La contrasena actual no es correcta.' });
       }
       await pool.query('UPDATE usuarios SET clave_hash = $2 WHERE id = $1', [req.usuario.id, await hashClave(nueva)]);
-      // Cierra las demas sesiones, por si la contrasena anterior estaba comprometida
+
       await pool.query('DELETE FROM sesiones WHERE usuario_id = $1 AND id_hash <> $2', [req.usuario.id, req.sesionHash]);
       res.json({ ok: true, mensaje: 'Contrasena actualizada.' });
     } catch (e) {
@@ -449,7 +450,7 @@ function montarRutas(app, ganchos = {}) {
       await pool.query('INSERT INTO viviendas (id, nombre, token_hash, creado_por) VALUES ($1, $2, $3, $4)',
                        [id, nombre, sha256(token), req.usuario.id]);
       await pool.query(`INSERT INTO miembros (vivienda_id, usuario_id, rol) VALUES ($1, $2, 'propietario')`, [id, req.usuario.id]);
-      // El token se muestra una sola vez; despues solo existe su resumen
+
       res.status(201).json({ ok: true, vivienda: { id, nombre, rol: 'propietario', tiene_token: true, miembros: 1 }, token });
     } catch (e) {
       res.status(500).json({ ok: false, mensaje: 'No se pudo crear la vivienda.', detalle: detalleError(e) });
@@ -468,8 +469,7 @@ function montarRutas(app, ganchos = {}) {
     }
   });
 
-  // Genera un token nuevo. El anterior deja de funcionar, asi que hay que
-  // actualizar el firmware del concentrador y de la camara.
+  // solo el propietario: genera otro token del concentrador (se guarda su hash)
   app.post('/viviendas/:id/token', requiereSesion, async (req, res) => {
     try {
       if (!(await exigirMiembro(req, res, req.params.id, 'propietario'))) return;
@@ -515,7 +515,7 @@ function montarRutas(app, ganchos = {}) {
     const uid = Number(req.params.uid);
     if (!Number.isInteger(uid)) return res.status(400).json({ ok: false, mensaje: 'Identificador invalido.' });
     try {
-      // Cualquiera puede salirse; solo un propietario puede sacar a otra persona
+
       const propio = uid === req.usuario.id;
       if (!(await exigirMiembro(req, res, req.params.id, propio ? 'miembro' : 'propietario'))) return;
       const objetivo = await rolEn(uid, req.params.id);
@@ -534,6 +534,7 @@ function montarRutas(app, ganchos = {}) {
     }
   });
 
+  //Solo el propietario: codigo temporal (maximo 20 activos)
   app.post('/viviendas/:id/invitaciones', requiereSesion, async (req, res) => {
     const horas = Math.min(Math.max(Number(req.body && req.body.horas) || 72, 1), 168);
     try {

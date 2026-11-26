@@ -1,29 +1,7 @@
-// Nodo periferico sobre ESP32-C3. No se conecta a Internet: lee sus sensores y manda cada evento por ESP-NOW
-// al concentrador (nodo_sensor.ino), que decide si suena la alarma y avisa al backend.
-//   [MC-38 + AM312] -> ESP32-C3 --ESP-NOW--> concentrador --Wi-Fi--> backend
-//
-// Emparejamiento automatico: no hay MAC ni canal en el codigo. La primera vez el C3 busca al concentrador en los
-// canales 1 a 13 y le pide enlazarse; este responde si tiene abierto el comando "emparejar". El C3 guarda la MAC
-// del concentrador en flash y, tras un reinicio, solo vuelve a buscar el canal (el del router).
-// Si el concentrador esta apagado, los eventos esperan en una cola pequena.
-//
-// Comandos por el Monitor Serie (115200, "Nueva linea"): ver, olvidar, reiniciar, ayuda, llave.
-//
-// Ahorro de bateria (USAR_SUENO): el nodo pasa casi todo el tiempo en suspension ligera con la radio apagada
-// (~0.2 mA en vez de ~60 mA). Lo despiertan un cambio del contacto magnetico (se envia al instante), el
-// movimiento del PIR (solo con la casa armada) y un temporizador (INTERVALO_LATIDO_MS) para el latido y para
-// preguntar si la casa sigue armada. El concentrador contesta cada transmision con el estado de armado
-// (TIPO_ARMADO); mientras el nodo no lo sabe, asume "armado". Con la casa desarmada el PIR no despierta al
-// nodo y el cambio llega en el siguiente latido. Para depurar sin dormir, USAR_SUENO = false.
-// El pull-up interno (~45 kohm) gasta ~70 uA por contacto cerrado; con 1 Mohm externo a 3V3 y
-// PULLUP_EXTERNO = true baja a ~3 uA.
-//
-// Conexiones (los pines se cambian abajo):
-//   MC-38: un cable al GPIO 4 y el otro a GND, con pull-up interno
-//   AM312: VCC a 3V3 (o 5V), GND a GND, VOUT al GPIO 4
-//   El GPIO 4 es el unico pin de sensor: se conecta el MC-38 o el AM312, segun USA_CONTACTOS / USA_PIR.
-// Evitar en el C3 los pines 2, 8 y 9 (arranque) y 18 y 19 (USB).
-
+// Nodo periferico ESP32-C3: lee un sensor (MC-38 o AM312 en el GPIO 4) y manda cada evento por ESP-NOW
+//el concentrador decide si suena la alarma y avisa al backend; el C3 no usa Internet
+// se configura por Monitor Serie (115200): ver, olvidar, llave, reiniciar
+//Casi todo el tiempo duerme con la radio apagada y despierta por el sensor o por el latido
 #include <WiFi.h>
 #include <Preferences.h>
 #include <esp_now.h>
@@ -39,95 +17,76 @@
 #include <esp_system.h>
 #endif
 
-// Para conservar los identificadores de un nodo ya registrado con el firmware
-// anterior. Si no, dejalos vacios y el nodo se llama c3-xxxxxx con su MAC.
-const char* NODO_ID_ANTIGUO = "";
-const char* ID_PIR_ANTIGUO  = "";
-const char* ZONA            = "";   // lugar del nodo, opcional (ej. "sala")
+// Lugar del nodo (opcional)
+const char* ZONA = "";
 
-// Cada MC-38 va entre su pin y GND. "idAntiguo" es opcional.
-struct ContactoCfg {
-  int pin;
-  const char* idAntiguo;
-};
-const ContactoCfg CONTACTOS[] = {
-  { 4, "" },
-};
-const int NUM_CONTACTOS = sizeof(CONTACTOS) / sizeof(CONTACTOS[0]);
+//pin del MC-38 (va entre el pin y GND)
+const int PINES_CONTACTOS[] = { 4 };
+const int NUM_CONTACTOS = sizeof(PINES_CONTACTOS) / sizeof(PINES_CONTACTOS[0]);
 const int MAX_CONTACTOS = 6;
 
-// Cada C3 lleva un solo sensor y comparte el GPIO 4. Deja en true solo el que tenga; el nodo magnetico
-// no necesita saber si la casa esta armada y por eso hace un latido mas espaciado.
+// un solo sensor por C3: se activa solo uno porque comparten el GPIO 4
 const bool USA_PIR = false;
 const bool USA_CONTACTOS = true;
 static_assert(!(USA_PIR && USA_CONTACTOS), "El PIR y el contacto comparten el GPIO 4: activa solo uno");
 const int NUM_ACTIVOS = USA_CONTACTOS ? NUM_CONTACTOS : 0;
 
-const int PIN_PIR = 4;    // salida del AM312, activa en alto (el mismo pin del contacto)
-const int PIN_LED = -1;   // LED de enlace opcional (-1 si no hay)
+const int PIN_PIR = 4;
+const int PIN_LED = -1;
 
+//Suspension ligera: baja el consumo de ~60 mA a ~0.2 mA
 const bool USAR_SUENO = true;
 
-// Modo de medicion (para probar con el USB conectado): no duerme y, en cada sesion de radio, imprime cuanto duro
-// encenderla, transmitir y apagarla para estimar el consumo promedio. Las corrientes son tipicas del ESP32-C3;
-// sustituyelas por las que midas.
+// Solo para estimar el consumo con el USB conectado (no duerme)
 const bool MODO_MEDICION = false;
-const float I_ACTIVO_MA = 70.0;    // radio encendida y transmitiendo
-const float I_DORMIDO_MA = 0.17;   // suspension ligera
-const bool PULLUP_EXTERNO = true;   // true si cada contacto lleva 1 Mohm a 3V3
+const float I_ACTIVO_MA = 70.0;
+const float I_DORMIDO_MA = 0.17;
+const bool PULLUP_EXTERNO = true;
 
-// Cifrado y firma de ESP-NOW; debe coincidir con el concentrador. La llave NO
-// esta en el codigo: se carga por consola con el comando llave y vive en la
-// flash. Con USAR_CIFRADO = true el nodo NUNCA transmite sin cifrar: si no hay llave guardada
-// se queda sin transmitir (y lo avisa) hasta que se le cargue la que muestra el concentrador.
+//debe coincidir con el concentrador; sin llave no transmite
 const bool USAR_CIFRADO = true;
 
-// Ventana ciega del PIR: con la casa desarmada el nodo no sabia si seguia asi hasta su siguiente latido (hasta 20 s)
-// y un movimiento en ese lapso se ignoraba. Con PIR_VERIFICA_ARMADO el PIR despierta siempre; si el nodo cree que la
-// casa esta desarmada, pregunta al concentrador (~30 ms) antes de descartar el movimiento. Si no hay respuesta se
-// asume armado (falla seguro) y el movimiento se envia.
+// con la casa desarmada el PIR pregunta antes de descartar el movimiento
 const bool PIR_VERIFICA_ARMADO = true;
 const unsigned long PIR_VERIFICA_TIMEOUT_MS = 2000;
 
 const unsigned long DEBOUNCE_MS = 50;
 const unsigned long BLOQUEO_PIR_MS = 8000;
-const unsigned long PIR_ESTABILIZACION_MS = 45000;   // el AM312 tarda 30-60 s en estabilizarse
-// Latido: demuestra que el nodo sigue vivo y corrige eventos perdidos. El nodo PIR
-// ademas pregunta con el si la casa esta armada, por eso va mas seguido. El
-// backend da un nodo por perdido a los 120 s, asi que no pasar de 60 s.
+const unsigned long PIR_ESTABILIZACION_MS = 45000;
+
+//Latido: el backend da un nodo por perdido a los 120 s
 const unsigned long INTERVALO_LATIDO_MS = USA_PIR ? 20000UL : 60000UL;
-// Potencia de transmision en cuartos de dBm (44 = 11 dBm). 0 = la del core
-// (20 dBm). Bajarla ahorra bateria si el concentrador esta cerca; probar el alcance.
+
 const int POTENCIA_TX_CUARTOS_DBM = 0;
-const unsigned long VENTANA_CONSOLA_MS = 15000;      // tras arrancar no duerme, para usar el Monitor Serie
-const unsigned long ESPERA_ARMADO_MS = 30;           // escucha la respuesta del concentrador
-const unsigned long BUSQUEDA_MAX_MS = 60000;         // espera maxima entre busquedas si no hay concentrador
+const unsigned long VENTANA_CONSOLA_MS = 15000;
+const unsigned long ESPERA_ARMADO_MS = 30;
+const unsigned long BUSQUEDA_MAX_MS = 60000;
 const unsigned long ESPERA_CONFIRMACION_MS = 80;
-const unsigned long ESPERA_RESPUESTA_MS = 100;       // por canal, al pedir emparejarse
+const unsigned long ESPERA_RESPUESTA_MS = 100;
 const int  REINTENTOS_ENVIO = 3;
 const int  FALLOS_PARA_REBUSCAR = 3;
 const unsigned long INTERVALO_BUSQUEDA_MS = 2000;
 
-// Protocolo: igual que en nodo_sensor.ino
-
+// Tipos de paquete (iguales en el concentrador)
 const uint8_t TIPO_EVENTO    = 1;
 const uint8_t TIPO_ESTADO    = 2;
 const uint8_t TIPO_HOLA      = 3;
 const uint8_t TIPO_EMPAREJAR = 4;
 const uint8_t TIPO_RESPUESTA = 5;
-const uint8_t TIPO_ARMADO    = 6;   // el concentrador dice si la casa esta armada (valor 1/0)
+const uint8_t TIPO_ARMADO    = 6;
 
+//paquete ESP-NOW de tamano fijo; tag = firma HMAC
 struct __attribute__((packed)) PaqueteSensor {
-  uint8_t  magia[2];      // 'S', 'R'
+  uint8_t  magia[2];
   uint8_t  version;
   uint8_t  tipo;
   uint32_t secuencia;
   char     nodoId[16];
   char     sensorId[24];
-  char     variable[16];  // "estado_puerta" o "movimiento"
+  char     variable[16];
   char     zona[16];
   int8_t   valor;
-  uint8_t  tag[8];        // firma HMAC-SHA256 recortada
+  uint8_t  tag[8];
 };
 
 const uint8_t MAC_BROADCAST[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
@@ -135,7 +94,7 @@ const uint8_t MAC_BROADCAST[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 char NODO_ID[16];
 char ID_PIR[24];
 char contactoId[MAX_CONTACTOS][24];
-char macPropia[13];   // MAC en hexadecimal sin separadores, para reconocer la respuesta
+char macPropia[13];
 
 int  contactoEstable[MAX_CONTACTOS];
 int  contactoPrevio[MAX_CONTACTOS];
@@ -148,14 +107,14 @@ unsigned long tUltimoPir = 0;
 
 Preferences prefs;
 
-// Una sola llave de 16 bytes por instalacion, en flash y nunca en el codigo: de ella salen la PMK, la LMK de cada
-// nodo y la llave de las firmas (HMAC-SHA256 recortada a 8 bytes). Sin llave funciona sin cifrar y lo avisa.
 const size_t LARGO_TAG = 8;
+// una llave por instalacion, guardada en flash; de ella salen las demas
 uint8_t llaveMaestra[16];
 uint8_t pmkDerivada[16];
 uint8_t llaveFirma[32];
 bool cifradoActivo = false;
 
+//Deriva PMK, LMK y llave de firma con SHA-256
 void derivarLlave(const char* etiqueta, const uint8_t* extra, size_t nExtra, uint8_t* salida32) {
   uint8_t buf[40];
   size_t n = 16;
@@ -166,13 +125,14 @@ void derivarLlave(const char* etiqueta, const uint8_t* extra, size_t nExtra, uin
   mbedtls_sha256(buf, n, salida32, 0);
 }
 
-// LMK de un nodo: depende de la llave y de la MAC de ese nodo
+// LMK propia de cada nodo (llave + su MAC)
 void lmkDeNodo(const uint8_t* macNodo, uint8_t* lmk16) {
   uint8_t h[32];
   derivarLlave("lmk", macNodo, 6, h);
   memcpy(lmk16, h, 16);
 }
 
+//firma HMAC-SHA256 recortada a 8 bytes
 bool hmacPaquete(const PaqueteSensor* p, uint8_t* tag8) {
   uint8_t h[32];
   const mbedtls_md_info_t* info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
@@ -187,7 +147,7 @@ void firmarPaquete(PaqueteSensor* p) {
   hmacPaquete(p, p->tag);
 }
 
-// Comparacion de tiempo constante
+// valida la firma comparando en tiempo constante
 bool paqueteAutentico(const PaqueteSensor* p) {
   if (!cifradoActivo) return true;
   uint8_t esperado[8];
@@ -197,6 +157,7 @@ bool paqueteAutentico(const PaqueteSensor* p) {
   return d == 0;
 }
 
+//Lee la llave de flash; sin ella no hay cifrado ni transmision
 void cargarLlave() {
   cifradoActivo = false;
   if (!USAR_CIFRADO) {
@@ -223,6 +184,7 @@ int nibbleHex(char c) {
   return -1;
 }
 
+// Guarda la llave pegada por consola (32 digitos hex)
 bool guardarLlaveHex(const String& hex) {
   if (hex.length() != 32) return false;
   uint8_t k[16];
@@ -235,32 +197,27 @@ bool guardarLlaveHex(const String& hex) {
   return true;
 }
 
-String llaveComoHex() {
-  uint8_t k[16];
-  if (prefs.getBytes("llave", k, 16) != 16) return String("");
-  char t[33];
-  for (int i = 0; i < 16; i++) snprintf(t + 2 * i, 3, "%02x", k[i]);
-  return String(t);
-}
-uint8_t hubMac[6];          // MAC del concentrador, guardada al emparejar
+uint8_t hubMac[6];
 bool hubGuardado = false;
 
-bool enlazado = false;      // hay canal comun con el concentrador
+bool enlazado = false;
 int  fallosSeguidos = 0;
 unsigned long tUltimaBusqueda = 0;
 unsigned long tUltimoLatido = 0;
 bool registroPirEnviado = false;
 int  rondasEmparejar = 0;
 
-bool armado = true;                 // hasta que el concentrador diga lo contrario, se vigila
-bool pirPendiente = false;          // hubo movimiento con la casa "desarmada": falta confirmar con el concentrador
+//se asume armado hasta que el concentrador diga lo contrario
+bool armado = true;
+// hubo movimiento con la casa "desarmada": falta confirmarlo
+bool pirPendiente = false;
 unsigned long tPirPendiente = 0;
 volatile bool armadoRecibido = false;
 volatile int8_t armadoValor = 1;
 bool radioActiva = false;
-int  canalHub = 0;                  // canal en el que se encontro al concentrador
+int  canalHub = 0;
 unsigned long intervaloBusqueda = INTERVALO_BUSQUEDA_MS;
-bool hubo_envio = false;            // hubo envios en este ciclo y falta oir la respuesta
+bool hubo_envio = false;
 
 unsigned long tRadioInicio = 0;
 unsigned long msRadioListo = 0;
@@ -270,13 +227,12 @@ unsigned long acumDormidoMs = 0;
 int paquetesSesion = 0;
 
 uint32_t secuencia = 0;
-volatile uint32_t ultimaSecEnviada = 0;   // las respuestas del concentrador deben repetirla
+volatile uint32_t ultimaSecEnviada = 0;
 
-// Resultado del ultimo envio, que llega en la funcion de confirmacion
+//Resultado del ultimo envio: llega en el callback
 volatile bool envioTerminado = false;
 volatile bool envioOk = false;
 
-// La respuesta del concentrador llega en la funcion de recepcion
 volatile bool respuestaRecibida = false;
 uint8_t macRespuesta[6];
 
@@ -294,7 +250,7 @@ String macATexto(const uint8_t* mac) {
   return String(t);
 }
 
-// Arma los identificadores a partir de la MAC del chip
+// Los ids salen de la MAC del chip (c3-xxxxxx)
 void armarIdentificadores() {
   uint8_t mac[6];
   esp_read_mac(mac, ESP_MAC_WIFI_STA);
@@ -302,17 +258,14 @@ void armarIdentificadores() {
 
   char corto[8];
   snprintf(corto, sizeof(corto), "%02x%02x%02x", mac[3], mac[4], mac[5]);
-  if (NODO_ID_ANTIGUO[0]) snprintf(NODO_ID, sizeof(NODO_ID), "%s", NODO_ID_ANTIGUO);
-  else snprintf(NODO_ID, sizeof(NODO_ID), "c3-%s", corto);
-  if (ID_PIR_ANTIGUO[0]) snprintf(ID_PIR, sizeof(ID_PIR), "%s", ID_PIR_ANTIGUO);
-  else snprintf(ID_PIR, sizeof(ID_PIR), "%s-pir", NODO_ID);
+  snprintf(NODO_ID, sizeof(NODO_ID), "c3-%s", corto);
+  snprintf(ID_PIR, sizeof(ID_PIR), "%s-pir", NODO_ID);
   for (int i = 0; i < NUM_ACTIVOS && i < MAX_CONTACTOS; i++) {
-    if (CONTACTOS[i].idAntiguo[0]) snprintf(contactoId[i], sizeof(contactoId[i]), "%s", CONTACTOS[i].idAntiguo);
-    else snprintf(contactoId[i], sizeof(contactoId[i]), "%s-gpio%d", NODO_ID, CONTACTOS[i].pin);
+    snprintf(contactoId[i], sizeof(contactoId[i]), "%s-gpio%d", NODO_ID, PINES_CONTACTOS[i]);
   }
 }
 
-// La firma de las funciones de callback cambio con la version del core de ESP32
+//la firma de este callback cambia segun la version del core
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 0)
 void alEnviar(const esp_now_send_info_t*, esp_now_send_status_t estado) {
 #else
@@ -322,15 +275,14 @@ void alEnviar(const uint8_t*, esp_now_send_status_t estado) {
   envioTerminado = true;
 }
 
-// Solo interesa la respuesta de emparejamiento dirigida a esta placa
+// solo acepta paquetes firmados: armado o respuesta de emparejamiento
 void procesarRecepcion(const uint8_t* mac, const uint8_t* datos, int largo) {
   if (largo != (int)sizeof(PaqueteSensor)) return;
   const PaqueteSensor* p = (const PaqueteSensor*)datos;
   if (p->magia[0] != 'S' || p->magia[1] != 'R' || p->version != 1) return;
-  if (!paqueteAutentico(p)) return;   // firma invalida: se ignora
+  if (!paqueteAutentico(p)) return;
 
-  // Estado de armado: solo del concentrador al que se esta enlazado, y solo
-  // como respuesta a lo ultimo que se envio (evita reenvios de respuestas viejas)
+  //El armado vale solo si viene del concentrador y contesta al ultimo envio
   if (p->tipo == TIPO_ARMADO) {
     if (hubGuardado && memcmp(mac, hubMac, 6) == 0 && strncmp(p->variable, macPropia, 12) == 0 &&
         p->secuencia == ultimaSecEnviada) {
@@ -343,7 +295,7 @@ void procesarRecepcion(const uint8_t* mac, const uint8_t* datos, int largo) {
   if (hubGuardado) return;
   if (p->tipo != TIPO_RESPUESTA) return;
   if (strncmp(p->variable, macPropia, 12) != 0) return;
-  if (p->secuencia != ultimaSecEnviada) return;   // debe contestar a nuestra peticion
+  if (p->secuencia != ultimaSecEnviada) return;
   memcpy(macRespuesta, mac, 6);
   respuestaRecibida = true;
 }
@@ -358,23 +310,25 @@ void alRecibir(const uint8_t* mac, const uint8_t* datos, int largo) {
 }
 #endif
 
+// Registra al concentrador como par cifrado (misma LMK que deriva el)
 bool registrarHub() {
   if (esp_now_is_peer_exist(hubMac)) esp_now_del_peer(hubMac);
   esp_now_peer_info_t par = {};
   memcpy(par.peer_addr, hubMac, 6);
-  par.channel = 0;   // 0 = el canal actual, que cambia al buscar
+  par.channel = 0;
   par.ifidx = WIFI_IF_STA;
   par.encrypt = cifradoActivo;
   if (cifradoActivo) {
     uint8_t propia[6];
     esp_read_mac(propia, ESP_MAC_WIFI_STA);
-    lmkDeNodo(propia, par.lmk);   // la misma LMK que deriva el concentrador para este nodo
+    lmkDeNodo(propia, par.lmk);
   }
   return esp_now_add_peer(&par) == ESP_OK;
 }
 
+//enciende Wi-Fi en modo STA, ESP-NOW y el par de broadcast
 bool iniciarEspNow() {
-  WiFi.persistent(false);   // no escribir la configuracion de Wi-Fi en flash en cada despertar
+  WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
   if (POTENCIA_TX_CUARTOS_DBM > 0) esp_wifi_set_max_tx_power(POTENCIA_TX_CUARTOS_DBM);
@@ -387,7 +341,6 @@ bool iniciarEspNow() {
   esp_now_register_send_cb(alEnviar);
   esp_now_register_recv_cb(alRecibir);
 
-  // Par de broadcast, para pedir el emparejamiento
   esp_now_peer_info_t bc = {};
   memcpy(bc.peer_addr, MAC_BROADCAST, 6);
   bc.channel = 0;
@@ -402,6 +355,7 @@ bool iniciarEspNow() {
   return true;
 }
 
+// arma un paquete nuevo con su numero de secuencia
 void llenarPaquete(PaqueteSensor &p, uint8_t tipo, const char* sensorId,
                    const char* variable, const char* zona, int valor) {
   memset(&p, 0, sizeof(p));
@@ -417,13 +371,13 @@ void llenarPaquete(PaqueteSensor &p, uint8_t tipo, const char* sensorId,
   p.valor = (int8_t)valor;
 }
 
-// Un envio con confirmacion. El unicast de ESP-NOW solo tiene exito si el
-// concentrador contesta, por eso sirve tambien para saber si el canal es correcto.
+//Envia y espera la confirmacion; tambien prueba que el canal sea el correcto
 bool enviarUnaVez(const PaqueteSensor &p) {
-  if (USAR_CIFRADO && !cifradoActivo) return false;   // falla cerrado: nunca se transmite sin cifrar
+  // Falla cerrado: nunca transmite sin cifrar
+  if (USAR_CIFRADO && !cifradoActivo) return false;
   envioTerminado = false;
   envioOk = false;
-  PaqueteSensor f = p;           // copia firmada: el original queda en la cola
+  PaqueteSensor f = p;
   firmarPaquete(&f);
   ultimaSecEnviada = f.secuencia;
   if (esp_now_send(hubMac, (const uint8_t*)&f, sizeof(f)) != ESP_OK) return false;
@@ -432,7 +386,7 @@ bool enviarUnaVez(const PaqueteSensor &p) {
   return envioTerminado && envioOk;
 }
 
-// Con el concentrador ya conocido: prueba los canales 1 a 13 hasta que confirme
+//con el concentrador ya conocido, prueba los canales 1 a 13
 bool buscarCanal() {
   Serial.println("[Enlace] Buscando el canal del concentrador.");
   PaqueteSensor hola;
@@ -453,8 +407,7 @@ bool buscarCanal() {
   return false;
 }
 
-// Sin concentrador guardado: pide emparejarse por broadcast en cada canal y
-// espera la respuesta. Solo contesta un concentrador con "emparejar" abierto.
+// sin concentrador guardado: pide enlazarse por broadcast en cada canal
 bool buscarEmparejamiento() {
   if (rondasEmparejar++ % 10 == 0) {
     Serial.println("[Emparejar] Buscando un concentrador. Escribe emparejar en el suyo.");
@@ -465,7 +418,7 @@ bool buscarEmparejamiento() {
     esp_wifi_set_channel(c, WIFI_SECOND_CHAN_NONE);
     delay(5);
     llenarPaquete(req, TIPO_EMPAREJAR, "-", "-", "-", 0);
-    if (USAR_CIFRADO && !cifradoActivo) return false;   // sin llave no se pide emparejar
+    if (USAR_CIFRADO && !cifradoActivo) return false;
     firmarPaquete(&req);
     ultimaSecEnviada = req.secuencia;
     esp_now_send(MAC_BROADCAST, (const uint8_t*)&req, sizeof(req));
@@ -476,6 +429,7 @@ bool buscarEmparejamiento() {
   return false;
 }
 
+//Enciende la radio solo cuando hay algo que transmitir
 bool radioEncender() {
   if (radioActiva) return true;
   tRadioInicio = millis();
@@ -487,6 +441,7 @@ bool radioEncender() {
   return true;
 }
 
+// Apaga la radio entre eventos para ahorrar bateria
 void radioApagar() {
   if (!radioActiva) return;
   esp_now_deinit();
@@ -506,6 +461,7 @@ void radioApagar() {
   }
 }
 
+//actualiza si la casa esta armada con lo que dijo el concentrador
 void aplicarArmado() {
   if (!armadoRecibido) return;
   armadoRecibido = false;
@@ -517,20 +473,19 @@ void aplicarArmado() {
   }
 }
 
-// Tras transmitir, el concentrador contesta en pocos milisegundos
+// tras transmitir, el concentrador contesta en pocos milisegundos
 void esperarArmado() {
   if (!hubo_envio) return;
   hubo_envio = false;
-  if (!USA_PIR) return;   // solo el PIR necesita saber si la casa esta armada
+  if (!USA_PIR) return;
   unsigned long t0 = millis();
   while (!armadoRecibido && millis() - t0 < ESPERA_ARMADO_MS) delay(1);
   aplicarArmado();
 }
 
-// Movimiento detectado cuando el nodo creia la casa desarmada: se confirma con el concentrador antes de descartarlo.
-// El concentrador contesta cualquier paquete con el estado de armado (~30 ms), asi que un TIPO_HOLA basta.
 void encolar(const PaqueteSensor &p);
 
+//Movimiento con la casa "desarmada": se confirma con el concentrador
 void resolverPirPendiente() {
   if (!pirPendiente) return;
   bool decidido = false;
@@ -545,11 +500,11 @@ void resolverPirPendiente() {
       if (armadoRecibido) { aplicarArmado(); decidido = true; }
     }
   }
-  if (!decidido && millis() - tPirPendiente < PIR_VERIFICA_TIMEOUT_MS) return;   // se reintenta en la siguiente vuelta
+  if (!decidido && millis() - tPirPendiente < PIR_VERIFICA_TIMEOUT_MS) return;
 
   pirPendiente = false;
   if (!decidido) {
-    armado = true;   // sin respuesta no se puede descartar: se asume armado
+    armado = true;
     Serial.println("[PIR] Sin respuesta del concentrador: se asume ARMADO.");
   }
   if (armado) {
@@ -562,26 +517,24 @@ void resolverPirPendiente() {
   }
 }
 
-// Suspension ligera con la radio ya apagada. Despierta por:
-//  - un cambio en cualquier contacto (se espera el nivel contrario al actual,
-//    asi que sea cual sea el cambio, abrir o cerrar, el nodo despierta);
-//  - el PIR en alto, solo si vigilarPir;
-//  - el temporizador.
+// Suspension ligera con la radio apagada; despierta por contacto, PIR o temporizador
 void dormir(unsigned long ms, bool vigilarPir) {
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
   for (int i = 0; i < NUM_ACTIVOS && i < MAX_CONTACTOS; i++) {
-    gpio_wakeup_enable((gpio_num_t)CONTACTOS[i].pin,
+    //espera el nivel contrario al actual, asi despierta al abrir y al cerrar
+    gpio_wakeup_enable((gpio_num_t)PINES_CONTACTOS[i],
                        contactoEstable[i] == HIGH ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL);
   }
   if (vigilarPir) gpio_wakeup_enable((gpio_num_t)PIN_PIR, GPIO_INTR_HIGH_LEVEL);
   esp_sleep_enable_gpio_wakeup();
   esp_sleep_enable_timer_wakeup(ms * 1000ULL);
-  if (Serial) Serial.flush();   // sin PC conectada, el USB no tiene a quien enviar
+  if (Serial) Serial.flush();
   esp_light_sleep_start();
-  for (int i = 0; i < NUM_ACTIVOS && i < MAX_CONTACTOS; i++) gpio_wakeup_disable((gpio_num_t)CONTACTOS[i].pin);
+  for (int i = 0; i < NUM_ACTIVOS && i < MAX_CONTACTOS; i++) gpio_wakeup_disable((gpio_num_t)PINES_CONTACTOS[i]);
   gpio_wakeup_disable((gpio_num_t)PIN_PIR);
 }
 
+// guarda la MAC del concentrador en flash
 void guardarHub() {
   memcpy(hubMac, macRespuesta, 6);
   prefs.putBytes("hub", hubMac, 6);
@@ -591,9 +544,10 @@ void guardarHub() {
   Serial.println(macATexto(hubMac));
 }
 
+//Cola de 16 eventos en RAM; si se llena, se descarta el mas antiguo
 void encolar(const PaqueteSensor &p) {
   if (colaTam >= CAP_COLA) {
-    // Llena: se descarta el mas antiguo para conservar lo reciente
+
     for (int i = 1; i < CAP_COLA; i++) cola[i - 1] = cola[i];
     colaTam = CAP_COLA - 1;
     Serial.println("[Cola] Llena. Se descarta el evento mas antiguo.");
@@ -601,6 +555,7 @@ void encolar(const PaqueteSensor &p) {
   cola[colaTam++] = p;
 }
 
+// Envia en orden; tras 3 fallos seguidos vuelve a buscar el canal
 void vaciarCola() {
   while (colaTam > 0 && enlazado) {
     bool ok = false;
@@ -618,7 +573,7 @@ void vaciarCola() {
     fallosSeguidos = 0;
     hubo_envio = true;
     paquetesSesion++;
-    // Cualquier paquete demuestra que el nodo esta vivo: se pospone el latido
+
     tUltimoLatido = millis() ? millis() : 1;
     Serial.print("[Envio] ");
     Serial.print(cola[0].tipo == TIPO_EVENTO ? "evento " : "estado ");
@@ -645,6 +600,7 @@ void mostrarEstado() {
   Serial.println("----------------------------");
 }
 
+//comandos del Monitor Serie
 void ejecutarComando(String linea) {
   linea.trim();
   linea.toLowerCase();
@@ -701,23 +657,24 @@ void indicarLed(bool encendido) {
   if (PIN_LED >= 0) digitalWrite(PIN_LED, encendido ? HIGH : LOW);
 }
 
+// arranque: pines, identificadores, llave y ESP-NOW
 void setup() {
-  // 80 MHz basta para ESP-NOW y gasta menos que los 160 MHz por defecto
+
+  //80 MHz bastan para ESP-NOW y gastan menos
   if (USAR_SUENO) setCpuFrequencyMhz(80);
   Serial.begin(115200);
   delay(300);
 
   for (int i = 0; i < NUM_ACTIVOS && i < MAX_CONTACTOS; i++) {
-    pinMode(CONTACTOS[i].pin, PULLUP_EXTERNO ? INPUT : INPUT_PULLUP);
+    pinMode(PINES_CONTACTOS[i], PULLUP_EXTERNO ? INPUT : INPUT_PULLUP);
   }
-  // Entrada simple para el AM312: su salida es debil y un pull-down interno
-  // la dejaria en un nivel intermedio
+
   if (USA_PIR) pinMode(PIN_PIR, INPUT);
-  else if (!USA_CONTACTOS) pinMode(PIN_PIR, INPUT_PULLDOWN);   // sin sensor, evita una entrada flotante
+  else if (!USA_CONTACTOS) pinMode(PIN_PIR, INPUT_PULLDOWN);
   if (PIN_LED >= 0) pinMode(PIN_LED, OUTPUT);
 
   for (int i = 0; i < NUM_ACTIVOS && i < MAX_CONTACTOS; i++) {
-    contactoEstable[i] = digitalRead(CONTACTOS[i].pin);
+    contactoEstable[i] = digitalRead(PINES_CONTACTOS[i]);
     contactoPrevio[i] = contactoEstable[i];
     tCambioContacto[i] = 0;
   }
@@ -730,10 +687,9 @@ void setup() {
     hubGuardado = true;
   }
 
-  // La secuencia nunca retrocede entre reinicios: sus 12 bits altos son un contador de arranques guardado en flash,
-  // asi el concentrador descarta secuencias menores (anti-replay) sin rechazar al nodo.
   uint32_t arranques = prefs.getUInt("arranques", 0) + 1;
   prefs.putUInt("arranques", arranques);
+  // La secuencia nunca retrocede: los 12 bits altos cuentan los arranques (anti-replay)
   secuencia = (arranques & 0xFFF) << 20;
 
   cargarLlave();
@@ -744,7 +700,7 @@ void setup() {
   Serial.print(" Nodo: "); Serial.println(NODO_ID);
   for (int i = 0; i < NUM_ACTIVOS && i < MAX_CONTACTOS; i++) {
     Serial.print(" Contacto "); Serial.print(contactoId[i]);
-    Serial.print(": GPIO "); Serial.println(CONTACTOS[i].pin);
+    Serial.print(": GPIO "); Serial.println(PINES_CONTACTOS[i]);
   }
   if (USA_PIR) { Serial.print(" PIR "); Serial.print(ID_PIR); Serial.print(": GPIO "); Serial.println(PIN_PIR); }
   Serial.println("==========================================");
@@ -767,20 +723,22 @@ void setup() {
   Serial.println(" s. Sus lecturas se ignoran hasta entonces.");
 }
 
+//ciclo: leer sensor, mantener el enlace, enviar la cola y dormir
 void loop() {
   unsigned long ahora = millis();
   atenderConsola();
 
-  // Contactos magneticos con filtrado de rebote
   for (int i = 0; i < NUM_ACTIVOS && i < MAX_CONTACTOS; i++) {
-    int lectura = digitalRead(CONTACTOS[i].pin);
+    int lectura = digitalRead(PINES_CONTACTOS[i]);
     if (lectura != contactoPrevio[i]) {
       tCambioContacto[i] = ahora;
       contactoPrevio[i] = lectura;
     }
+    // filtro de rebote: el cambio vale si se mantiene 50 ms
     if ((ahora - tCambioContacto[i]) > DEBOUNCE_MS && lectura != contactoEstable[i]) {
       contactoEstable[i] = lectura;
-      int valor = (lectura == HIGH) ? 1 : 0;   // abierto = 1
+      //Abierto = 1 (el iman se separo)
+      int valor = (lectura == HIGH) ? 1 : 0;
       Serial.print("[Contacto] ");
       Serial.print(contactoId[i]);
       Serial.println(valor ? " ABIERTO" : " CERRADO");
@@ -791,13 +749,13 @@ void loop() {
   }
 
   if (!USA_PIR) {
-    // este nodo no lleva PIR
+
   } else if (!pirListo) {
     if (ahora >= PIR_ESTABILIZACION_MS) {
       pirListo = true;
       pirPulso = false;
       pirPrevio = digitalRead(PIN_PIR);
-      // Con suspension no se usa interrupcion: el despertar por nivel hace su trabajo
+
       if (!USAR_SUENO) attachInterrupt(digitalPinToInterrupt(PIN_PIR), alDetectarPir, RISING);
       Serial.print("[PIR] Listo en GPIO ");
       Serial.print(PIN_PIR);
@@ -805,7 +763,7 @@ void loop() {
       Serial.println(pirPrevio);
     }
   } else {
-    // Respaldo por sondeo por si la interrupcion no se dispara
+
     int lp = digitalRead(PIN_PIR);
     if (lp == HIGH && pirPrevio == LOW) pirPulso = true;
     pirPrevio = lp;
@@ -833,7 +791,7 @@ void loop() {
     }
   }
 
-  // Con suspension, la radio solo se enciende cuando hay algo que transmitir
+  // Con sueno, la radio solo se enciende si hay algo que hacer
   bool tocaLatido = hubGuardado && enlazado && (tUltimoLatido == 0 || ahora - tUltimoLatido >= INTERVALO_LATIDO_MS);
   bool tocaBuscar = !enlazado && ahora - tUltimaBusqueda >= (hubGuardado ? intervaloBusqueda : INTERVALO_BUSQUEDA_MS);
   if (USAR_SUENO && hubGuardado && !radioActiva && (colaTam > 0 || tocaLatido || tocaBuscar || pirPendiente)) {
@@ -850,15 +808,15 @@ void loop() {
       }
     } else {
       enlazado = buscarCanal();
-      // Sin concentrador, cada intento espera mas para no gastar la bateria
+
       if (enlazado) intervaloBusqueda = INTERVALO_BUSQUEDA_MS;
       else intervaloBusqueda = min(intervaloBusqueda * 2, BUSQUEDA_MAX_MS);
     }
     fallosSeguidos = 0;
-    if (enlazado) tUltimoLatido = 0;   // reporta el estado enseguida
+    if (enlazado) tUltimoLatido = 0;
   }
 
-  // Estado periodico: registra los sensores y corrige eventos perdidos
+  //latido: reporta el estado y corrige eventos perdidos
   if (radioActiva && enlazado && (tUltimoLatido == 0 || ahora - tUltimoLatido >= INTERVALO_LATIDO_MS)) {
     tUltimoLatido = ahora ? ahora : 1;
     PaqueteSensor p;
@@ -884,15 +842,15 @@ void loop() {
     return;
   }
 
-  // No dormir mientras haya algo por resolver
+  // no duerme mientras haya algo por resolver
   bool pendiente = colaTam > 0 || pirPendiente || Serial.available();
   for (int i = 0; i < NUM_ACTIVOS && i < MAX_CONTACTOS; i++) {
-    if (digitalRead(CONTACTOS[i].pin) != contactoEstable[i]) pendiente = true;   // rebote en curso
+    if (digitalRead(PINES_CONTACTOS[i]) != contactoEstable[i]) pendiente = true;
   }
   if (pendiente) { delay(5); return; }
 
-  // Cuanto dormir como maximo: hasta el siguiente latido o intento de busqueda
   ahora = millis();
+  //Duerme como maximo hasta el siguiente latido o intento de busqueda
   unsigned long limite;
   if (enlazado) {
     unsigned long t = ahora - tUltimoLatido;
@@ -906,8 +864,7 @@ void loop() {
     if (resto < limite) limite = resto;
   }
 
-  // El PIR solo despierta al nodo si la casa esta armada y el sensor esta en
-  // reposo (en alto no se puede esperar un nivel alto; se revisa cada 300 ms).
+  // El PIR solo despierta al nodo si esta en reposo y la casa esta armada
   bool vigilarPir = false;
   if (USA_PIR && pirListo && (armado || PIR_VERIFICA_ARMADO)) {
     bool libre = digitalRead(PIN_PIR) == LOW && (tUltimoPir == 0 || ahora - tUltimoPir > BLOQUEO_PIR_MS);
@@ -918,7 +875,7 @@ void loop() {
   radioApagar();
   indicarLed(false);
   if (MODO_MEDICION) {
-    // Sin dormir, para no perder el USB; ese tiempo se cuenta como "dormido"
+
     unsigned long espera = limite > 2000 ? 2000 : limite;
     delay(espera);
     acumDormidoMs += espera;

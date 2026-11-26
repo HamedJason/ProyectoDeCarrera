@@ -1,22 +1,14 @@
-// Concentrador (ESP32 DevKit): la unica placa conectada al Wi-Fi y al backend. Recibe por ESP-NOW los eventos de los
-// nodos C3 (nodo_c3.ino), decide si suena la sirena y avisa al servidor. La alarma funciona aunque no haya Internet.
-//
-// Configuracion sin recompilar: abre el Monitor Serie a 115200 con "Nueva linea" y escribe los comandos;
-// todo queda en flash y sobrevive a reinicios:
-//   wifi NOMBRE_DE_LA_RED
-//   clave PASSWORD
-//   token hv_...         (Ajustes > Vivienda > Administrar > Dispositivos)
-//   servidor http://dominio:8080
-//   emparejar            (abre 2 min para que los C3 se enlacen solos)
-// "ayuda" muestra el resto. Libreria necesaria: ArduinoJson (Benoit Blanchon) 7.x
-
+// Concentrador (ESP32 DevKit): la unica placa con Wi-Fi; recibe por ESP-NOW los eventos de los C3
+//decide si suena la sirena y avisa al backend; la alarma suena aunque no haya Internet
+// se configura por Monitor Serie (115200): wifi, clave, token, servidor, emparejar; todo queda en flash
+//Libreria necesaria: ArduinoJson 7.x
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <Preferences.h>
 #include <time.h>
 #include "raiz_tls.h"
-#include "cola_flash.h"   // cola persistente de eventos en flash (LittleFS)
+#include "cola_flash.h"
 #include <ArduinoJson.h>
 #include <esp_now.h>
 #include <mbedtls/md.h>
@@ -28,38 +20,31 @@
 #include <esp_system.h>
 #endif
 
-// Valores por omision: se pueden cambiar por comando y solo se usan si no hay nada guardado.
-
-// HTTPS por omision: el trafico dispositivo-servidor va cifrado y se valida el certificado del servidor (raiz_tls.h).
-// Para una prueba local sin TLS se cambia por comando: servidor http://IP:PUERTO
+// Valores por omision: solo valen si no hay nada guardado (HTTPS por defecto)
 const char* BACKEND_POR_DEFECTO  = "https://sentinelhome.ddns.net";
-const char* VIVIENDA_POR_DEFECTO = "casa-001";   // solo cuenta con el token global antiguo
-const char* NODO_ID = "hub-01";                  // nombre de este concentrador
+const char* VIVIENDA_POR_DEFECTO = "casa-001";
+const char* NODO_ID = "hub-01";
 
-// Si es true lee los sensores de las tablas de abajo ademas de los C3
+//opcional: leer tambien sensores conectados directo a este concentrador
 const bool USAR_SENSORES_LOCALES = false;
 
-// Si es true, el servidor valida el certificado HTTPS. Pon false solo para
-// diagnostico: cifra pero no comprueba quien responde.
+// valida el certificado del servidor; false solo para diagnostico
 const bool HTTPS_VERIFICAR = true;
 
-// Cifrado y firma de ESP-NOW; debe coincidir con nodo_c3.ino. La llave NO esta en el codigo y vive en la flash.
-// Con USAR_CIFRADO = true el cifrado NUNCA queda apagado: si no hay llave guardada, el concentrador genera una al
-// primer arranque (la muestra una vez; despues, "llave mostrar") y los nodos C3 sin llave no transmiten.
+//Debe coincidir con los C3; sin llave se genera una al arrancar
 const bool USAR_CIFRADO = true;
 
-// Sirena: buzzer activo o modulo relevador entre este pin y GND
+// Salida de la sirena (buzzer o relevador) y LED de estado
 const int PIN_SALIDA = 4;
 const int PIN_LED_ESTADO = 2;
 
-// Contactos MC-38: un cable al pin y otro a GND (pull-up interno).
-// Pines recomendados: 4, 16, 17, 21, 22, 23. Evitar 0, 2, 5, 12, 15 y 34-39.
+//contacto MC-38 local: pin a GND con pull-up interno
 struct Contacto {
   const char* sensorId;
   const char* zona;
   int pin;
-  int estable;             // lectura ya filtrada
-  int previa;              // ultima lectura cruda
+  int estable;
+  int previa;
   unsigned long tCambio;
 };
 
@@ -68,14 +53,13 @@ Contacto contactos[] = {
 };
 const int NUM_CONTACTOS = USAR_SENSORES_LOCALES ? (int)(sizeof(contactos) / sizeof(contactos[0])) : 0;
 
-// Sensores de movimiento AM312. Pines recomendados: 18, 19, 25, 26, 27.
-// El GPIO 5 no sirve: es de arranque y da lecturas falsas.
+// sensor de movimiento AM312 local
 struct Pir {
   const char* sensorId;
   const char* zona;
   int pin;
-  volatile bool pulso;     // lo levanta la interrupcion
-  unsigned long tUltimo;   // ultimo evento aceptado
+  volatile bool pulso;
+  unsigned long tUltimo;
   int previa;
 };
 
@@ -84,16 +68,15 @@ Pir pirs[] = {
 };
 const int NUM_PIRS = USAR_SENSORES_LOCALES ? (int)(sizeof(pirs) / sizeof(pirs[0])) : 0;
 
-// Protocolo ESP-NOW: igual que en nodo_c3.ino. Los tipos van antes de las funciones porque el Arduino IDE
-// genera los prototipos al inicio del archivo.
-
+//Protocolo ESP-NOW (igual que en nodo_c3.ino)
 const uint8_t TIPO_EVENTO    = 1;
 const uint8_t TIPO_ESTADO    = 2;
-const uint8_t TIPO_HOLA      = 3;   // prueba de canal
-const uint8_t TIPO_EMPAREJAR = 4;   // el C3 pide enlazarse (broadcast)
-const uint8_t TIPO_RESPUESTA = 5;   // el concentrador acepta (broadcast con la MAC del C3)
-const uint8_t TIPO_ARMADO    = 6;   // el concentrador informa si la casa esta armada (valor 1/0)
+const uint8_t TIPO_HOLA      = 3;
+const uint8_t TIPO_EMPAREJAR = 4;
+const uint8_t TIPO_RESPUESTA = 5;
+const uint8_t TIPO_ARMADO    = 6;
 
+// Paquete de tamano fijo; tag = firma HMAC
 struct __attribute__((packed)) PaqueteSensor {
   uint8_t  magia[2];
   uint8_t  version;
@@ -104,7 +87,7 @@ struct __attribute__((packed)) PaqueteSensor {
   char     variable[16];
   char     zona[16];
   int8_t   valor;
-  uint8_t  tag[8];        // firma HMAC-SHA256 recortada
+  uint8_t  tag[8];
 };
 
 struct OrigenRemoto { uint8_t mac[6]; uint32_t ultimaSecuencia; bool usado; };
@@ -113,6 +96,7 @@ struct EstadoRemoto { char sensorId[24]; int valor; bool usado; };
 const int MAX_NODOS = 6;
 const int MAX_SENSORES_NODO = 6;
 struct SensorVisto { char sensorId[24]; char variable[16]; char zona[16]; };
+//nodos y sensores escuchados; se reportan al backend en el latido
 struct NodoVisto {
   bool usado;
   char nodoId[16];
@@ -126,14 +110,14 @@ const uint8_t MAC_BROADCAST[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 
 Preferences prefs;
 
-// Una sola llave de 16 bytes por instalacion, en flash y nunca en el codigo: de ella salen la PMK, la LMK de cada
-// nodo y la llave de las firmas (HMAC-SHA256 recortada a 8 bytes). Sin llave funciona sin cifrar y lo avisa.
 const size_t LARGO_TAG = 8;
+// una llave por instalacion (flash); de ella salen PMK, LMK y firma
 uint8_t llaveMaestra[16];
 uint8_t pmkDerivada[16];
 uint8_t llaveFirma[32];
 bool cifradoActivo = false;
 
+//Deriva PMK, LMK y llave de firma con SHA-256
 void derivarLlave(const char* etiqueta, const uint8_t* extra, size_t nExtra, uint8_t* salida32) {
   uint8_t buf[40];
   size_t n = 16;
@@ -144,13 +128,14 @@ void derivarLlave(const char* etiqueta, const uint8_t* extra, size_t nExtra, uin
   mbedtls_sha256(buf, n, salida32, 0);
 }
 
-// LMK de un nodo: depende de la llave y de la MAC de ese nodo
+// LMK propia de cada nodo
 void lmkDeNodo(const uint8_t* macNodo, uint8_t* lmk16) {
   uint8_t h[32];
   derivarLlave("lmk", macNodo, 6, h);
   memcpy(lmk16, h, 16);
 }
 
+//HMAC-SHA256 recortado a 8 bytes
 bool hmacPaquete(const PaqueteSensor* p, uint8_t* tag8) {
   uint8_t h[32];
   const mbedtls_md_info_t* info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
@@ -165,7 +150,7 @@ void firmarPaquete(PaqueteSensor* p) {
   hmacPaquete(p, p->tag);
 }
 
-// Comparacion de tiempo constante
+// compara la firma en tiempo constante
 bool paqueteAutentico(const PaqueteSensor* p) {
   if (!cifradoActivo) return true;
   uint8_t esperado[8];
@@ -177,6 +162,7 @@ bool paqueteAutentico(const PaqueteSensor* p) {
 
 String llaveComoHex();
 
+//Sin llave genera una aleatoria: falla cerrado, nunca opera sin cifrar
 void cargarLlave() {
   cifradoActivo = false;
   if (!USAR_CIFRADO) {
@@ -184,8 +170,7 @@ void cargarLlave() {
     return;
   }
   if (prefs.getBytesLength("llave") != 16) {
-    // Falla cerrado: en vez de operar sin proteccion se genera una llave aleatoria de 128 bits con el generador de
-    // hardware del ESP32 y se guarda en flash.
+
     uint8_t nueva[16];
     esp_fill_random(nueva, 16);
     prefs.putBytes("llave", nueva, 16);
@@ -231,15 +216,15 @@ String llaveComoHex() {
 }
 String cfgSsid, cfgClave, cfgToken, cfgServidor, cfgVivienda;
 
-// Estado de armado: se declara aqui porque cargarConfig() lo restaura desde la flash
+// Estado de armado y modo silencioso; se restauran de flash al arrancar
 bool sistemaArmado   = false;
-bool armadoConocido  = false;   // hay un valor confiable (restaurado de la flash o consultado al servidor)
+bool armadoConocido  = false;
 bool modoSilencioso  = false;
-bool armadoGuardado  = false;   // lo ultimo escrito en flash: solo se escribe cuando cambia
+bool armadoGuardado  = false;
 bool silencioGuardado = false;
 
-// MACs de los C3 emparejados (se guardan en la flash)
-const int MAX_PAREADOS = 6;   // tambien es el maximo de pares cifrados de ESP-NOW
+const int MAX_PAREADOS = 6;
+//mACs de los C3 emparejados (se guardan en flash)
 uint8_t pareados[MAX_PAREADOS][6];
 int numPareados = 0;
 
@@ -260,6 +245,7 @@ String macATexto(const uint8_t* mac) {
   return String(t);
 }
 
+// lee la configuracion y el ultimo estado de armado
 void cargarConfig() {
   prefs.begin("seguridad", false);
   cfgSsid     = prefs.getString("ssid", "");
@@ -268,8 +254,6 @@ void cargarConfig() {
   cfgServidor = prefs.getString("servidor", BACKEND_POR_DEFECTO);
   cfgVivienda = prefs.getString("vivienda", VIVIENDA_POR_DEFECTO);
 
-  // Ultimo estado de armado conocido: tras un reinicio (corte de luz) se recupera de la flash y la casa sigue
-  // vigilada aunque no haya Internet para preguntarle al servidor. Si el servidor responde, su valor manda.
   armadoConocido  = prefs.isKey("armado");
   sistemaArmado   = prefs.getBool("armado", false);
   modoSilencioso  = prefs.getBool("silencio", false);
@@ -290,27 +274,26 @@ void guardarNodos() {
 }
 
 const unsigned long DEBOUNCE_MS = 50;
-const unsigned long BLOQUEO_PIR_MS = 8000;           // espera minima entre eventos de movimiento
-const unsigned long PIR_ESTABILIZACION_MS = 45000;   // el AM312 tarda 30-60 s tras energizarse
+const unsigned long BLOQUEO_PIR_MS = 8000;
+const unsigned long PIR_ESTABILIZACION_MS = 45000;
 const unsigned long INTERVALO_ESTADO_MS = 2000;
 const unsigned long TIMEOUT_HTTP_MS = 5000;
 const unsigned long INTERVALO_RECONEXION_MS = 10000;
 const unsigned long DURACION_EMPAREJAR_MS = 120000;
 const int  MAX_REINTENTOS   = 3;
-const int  CAPACIDAD_BUFFER = 20;            // solo para el respaldo en RAM si la flash no esta disponible
-const int  MAX_ENVIOS_POR_PASADA = 5;        // eventos que se vacian de la cola en cada vuelta del ciclo
+const int  CAPACIDAD_BUFFER = 20;
+const int  MAX_ENVIOS_POR_PASADA = 5;
 
-const unsigned long DURACION_SIRENA_MS = 30000;   // tiempo maximo si nadie la apaga
+//Tope de la sirena si nadie la apaga
+const unsigned long DURACION_SIRENA_MS = 30000;
 
-// Con un LED o buzzer la salida parpadea; con sirena real en relevador, ponlo en false
 const bool SALIDA_INTERMITENTE = true;
 const unsigned long INTERVALO_PARPADEO_MS = 300;
 const unsigned long INTERVALO_REPORTE_ALARMA_MS = 1000;
 
 bool pirListo = false;
 
-// El AM312 deja su salida en alto solo ~2 s, asi que el flanco se captura con
-// interrupcion para no perderlo mientras el ciclo espera una peticion HTTP.
+// El AM312 sube su salida ~2 s: se captura con interrupcion
 void IRAM_ATTR alDetectarPir(void* arg) {
   pirs[(int)(intptr_t)arg].pulso = true;
 }
@@ -320,59 +303,56 @@ unsigned long contadorRegistro = 0;
 unsigned long enviosExitosos = 0;
 unsigned long enviosFallidos = 0;
 
-bool salidaManual    = false;   // activacion directa desde la app
+bool salidaManual    = false;
 
 bool sirenaPorAlarma = false;
 unsigned long tInicioSirena = 0;
 
-// La alarma se decide localmente y despues se informa al backend
-bool alarmaReportadaActiva = false;   // ultimo valor que el backend conoce
-bool alarmaConfirmada = false;        // el backend ya la vio activa
+//la alarma se decide aqui y despues se informa al backend
+bool alarmaReportadaActiva = false;
+bool alarmaConfirmada = false;
 char motivoAlarma[20] = "";
 char zonaAlarma[20]   = "";
 char sensorAlarma[24] = "";
 char nodoAlarma[16]   = "";
 unsigned long tUltimoReporteAlarma = 0;
-unsigned long tDisparoAlarma = 0;     // para medir cuanto tarda en avisar
+unsigned long tDisparoAlarma = 0;
 
 bool wifiEstabaConectado = false;
 unsigned long tUltimoIntentoWiFi = 0;
 
-// Emparejamiento: la ventana la abre el comando "emparejar"
 volatile bool emparejando = false;
 unsigned long tFinEmparejar = 0;
-volatile bool nodoNuevo = false;     // la recepcion avisa al ciclo principal
+volatile bool nodoNuevo = false;
 volatile bool nodosLlenos = false;
 char nombreNuevo[16] = "";
 uint8_t macNueva[6];
 volatile bool hayDesconocido = false;
 uint8_t macDesconocida[6];
 
-// Cola de eventos sin enviar. La principal vive en flash (sobrevive a reinicios); si la flash no se pudo montar se
-// usa un respaldo en RAM de CAPACIDAD_BUFFER eventos y se avisa.
+// cola de eventos sin enviar: en flash; si falla, respaldo en RAM
 ColaFlash colaFlash;
 RegistroCola bufferRam[CAPACIDAD_BUFFER];
 int eventosEnBuffer = 0;
-uint32_t idArranque = 0;   // aleatorio en cada arranque: junto con el contador identifica cada evento de forma unica
-
-// HTTP / HTTPS: el esquema de la URL del servidor decide si es http:// o https://
+uint32_t idArranque = 0;
 
 WiFiClient clienteRed;
 WiFiClientSecure clienteTls;
 bool tlsConfigurado = false;
 
+//El esquema de la URL decide HTTP o HTTPS
 bool usaHttps() { return cfgServidor.startsWith("https://"); }
 bool hayHora() { return time(nullptr) > 1700000000; }
-// Sin hora no se puede validar el certificado HTTPS
+
+// Con HTTPS tambien exige hora, para validar el certificado
 bool redLista() {
   return WiFi.status() == WL_CONNECTED && cfgToken.length() > 0 && (!usaHttps() || hayHora());
 }
-// La hora por NTP se necesita siempre: valida el certificado HTTPS y ademas fecha cada evento (marcas de tiempo reales)
+
+//NTP: valida el certificado y fecha cada evento
 void sincronizarHora() { configTime(0, 0, "pool.ntp.org", "time.google.com"); }
 
-// Hora real de un evento guardado: la capturada si ya habia hora; si no, se reconstruye con el tiempo transcurrido
-// desde el arranque en que se capturo (solo valido dentro del mismo arranque). Sin ninguna de las dos, el servidor
-// usa la hora de llegada.
+// hora real del evento: la capturada o una reconstruida con millis()
 bool horaDeEvento(const RegistroCola& r, uint32_t& ts, const char*& origen) {
   if (r.tsUnix != 0) { ts = r.tsUnix; origen = "dispositivo"; return true; }
   if (r.arranque == idArranque && hayHora()) {
@@ -383,6 +363,7 @@ bool horaDeEvento(const RegistroCola& r, uint32_t& ts, const char*& origen) {
   return false;
 }
 
+//Cliente HTTP o HTTPS segun la URL del servidor
 WiFiClient& clienteBackend() {
   if (!usaHttps()) return clienteRed;
   if (!tlsConfigurado) {
@@ -397,8 +378,7 @@ void sincronizarAlarma();
 void iniciarEspNow();
 void registrarPares();
 
-// Wi-Fi no bloqueante: nunca detiene el ciclo; mientras espera la red, los sensores se siguen leyendo.
-
+// Wi-Fi sin bloquear: el ciclo sigue leyendo mientras conecta
 void conectarWiFi() {
   if (cfgSsid.length() == 0) return;
   WiFi.begin(cfgSsid.c_str(), cfgClave.length() ? cfgClave.c_str() : nullptr);
@@ -414,6 +394,7 @@ void reconectarWiFi() {
   conectarWiFi();
 }
 
+//reconecta en segundo plano si se cae la red
 void atenderWiFi() {
   if (cfgSsid.length() == 0) return;
 
@@ -443,7 +424,7 @@ void atenderWiFi() {
 
 void iniciarWiFi() {
   WiFi.mode(WIFI_STA);
-  WiFi.setSleep(false);   // con el ahorro de energia cada peticion tarda 100-300 ms mas
+  WiFi.setSleep(false);
   iniciarEspNow();
   if (cfgSsid.length() > 0) {
     Serial.print("[WiFi] Conectando a ");
@@ -452,8 +433,7 @@ void iniciarWiFi() {
   }
 }
 
-// Envia un evento al servidor. El uid_evento hace el reenvio seguro: si la confirmacion se pierde y el evento se
-// repite, el servidor lo reconoce y responde 200 (duplicada) en vez de registrarlo dos veces.
+// POST /mediciones; uid_evento evita duplicados si el envio se repite
 bool enviarRegistro(const RegistroCola& reg, long &latenciaMs) {
   if (!redLista()) return false;
 
@@ -465,6 +445,7 @@ bool enviarRegistro(const RegistroCola& reg, long &latenciaMs) {
   http.addHeader("X-Device-Token", cfgToken);
 
   char uid[24];
+  //Uid_evento = arranque + numero: unico por evento
   snprintf(uid, sizeof(uid), "%08lx-%lu", (unsigned long)reg.arranque, (unsigned long)reg.numero);
 
   JsonDocument doc;
@@ -502,10 +483,11 @@ bool enviarRegistro(const RegistroCola& reg, long &latenciaMs) {
   Serial.println(" ms");
 
   if (codigo == 401 || codigo == 403) Serial.println("   Token rechazado. Revisa el comando token.");
-  return (codigo == 201 || codigo == 200);   // 200 = el servidor ya lo tenia (reenvio): tambien se da por entregado
+  // 200 = el servidor ya lo tenia: tambien cuenta como entregado
+  return (codigo == 201 || codigo == 200);
 }
 
-// Guarda el evento para enviarlo despues. En flash si se puede (sobrevive a un reinicio); si no, en RAM.
+//guarda en flash (sobrevive a reinicios) o, si falla, en RAM
 void guardarEnBuffer(const RegistroCola& reg) {
   if (colaFlash.disponible()) {
     if (colaFlash.agregar(reg)) {
@@ -529,8 +511,7 @@ uint32_t eventosPendientes() {
   return colaFlash.pendientes() + (uint32_t)eventosEnBuffer;
 }
 
-// Vacia la cola en orden. Se detiene en el primer fallo para no perder el orden y no gastar tiempo sin red; el evento
-// solo se quita de la flash cuando el servidor confirmo.
+// envia lo pendiente en orden y se detiene en el primer fallo
 void intentarVaciarBuffer() {
   if (eventosPendientes() == 0 || !redLista()) return;
 
@@ -539,12 +520,12 @@ void intentarVaciarBuffer() {
   while (enviados < MAX_ENVIOS_POR_PASADA && colaFlash.pendientes() > 0 && colaFlash.siguiente(r)) {
     long lat = 0;
     if (!enviarRegistro(r, lat)) return;
+    //Solo se borra de flash cuando el servidor confirmo
     colaFlash.confirmar();
     enviosExitosos++;
     enviados++;
   }
 
-  // Respaldo en RAM (solo si la flash fallo alguna vez)
   if (eventosEnBuffer > 0 && enviados < MAX_ENVIOS_POR_PASADA) {
     int ok = 0;
     for (int i = 0; i < eventosEnBuffer && enviados < MAX_ENVIOS_POR_PASADA; i++) {
@@ -573,9 +554,7 @@ void guardarDatosAlarma(const char* variable, const char* zona, const char* sens
   strncpy(nodoAlarma, nodoId, sizeof(nodoAlarma) - 1);       nodoAlarma[sizeof(nodoAlarma) - 1] = '\0';
 }
 
-// Decide que hacer con un evento. La sirena suena solo si el sistema esta armado,
-// el evento es de alarma y no hay modo silencioso. El registro se hace siempre:
-// el modo silencioso suprime el ruido, no la evidencia.
+// Suena solo si esta armado, es alarma y no hay modo silencioso; siempre se registra
 void procesarEvento(const char* variable, const char* zona,
                     const char* sensorId, const char* nodoId, int valor, bool esAlarma) {
   contadorRegistro++;
@@ -593,12 +572,13 @@ void procesarEvento(const char* variable, const char* zona,
   Serial.print(" nodo=");
   Serial.println(nodoId);
 
+  //alarma: se avisa antes de registrar la medicion para no retrasar la notificacion
   if (esAlarma && sistemaArmado) {
     guardarDatosAlarma(variable, zona, sensorId, nodoId);
     if (modoSilencioso) {
       Serial.println("   ALARMA en modo silencioso. Se notifica sin activar la salida.");
       tDisparoAlarma = millis();
-      enviarAlarma(true, true);   // un solo intento, solo sirve para la notificacion
+      enviarAlarma(true, true);
     } else {
       Serial.println("   ALARMA. Se activa la salida audible.");
       if (!sirenaPorAlarma) {
@@ -608,14 +588,14 @@ void procesarEvento(const char* variable, const char* zona,
       sirenaPorAlarma = true;
       tInicioSirena = millis();
       tDisparoAlarma = tInicioSirena;
-      // El aviso sale antes que el registro de la medicion para no retrasar la notificacion
+
       sincronizarAlarma();
     }
   } else if (esAlarma) {
     Serial.println("   Sistema desarmado. Solo se registra el evento.");
   }
 
-  // El evento se arma una vez, con la hora a la que OCURRIO (no a la que llegue al servidor)
+  // el evento lleva la hora a la que OCURRIO, no a la que llegue al servidor
   RegistroCola reg;
   memset(&reg, 0, sizeof(reg));
   reg.arranque = idArranque;
@@ -634,8 +614,9 @@ void procesarEvento(const char* variable, const char* zona,
 
   if (!redLista()) {
     Serial.println("   Sin conexion. El evento se conserva en la cola.");
+  //Si ya hay eventos esperando, este va detras para respetar el orden
   } else if (eventosPendientes() > 0) {
-    // Ya hay eventos esperando: este se forma detras de ellos y se vacian en orden
+
     Serial.println("   Hay eventos pendientes: se encola para respetar el orden.");
   } else {
     for (int intento = 1; intento <= MAX_REINTENTOS && !enviado; intento++) {
@@ -657,8 +638,7 @@ void procesarEvento(const char* variable, const char* zona,
   Serial.println(enviosFallidos);
 }
 
-// Avisa al backend de una alarma. Con silenciosa = true es solo para notificar,
-// porque no hay sirena que apagar despues.
+// POST /alarma; silenciosa = solo notificar (no hay sirena que apagar)
 bool enviarAlarma(bool activa, bool silenciosa) {
   if (!redLista()) return false;
 
@@ -695,7 +675,7 @@ bool enviarAlarma(bool activa, bool silenciosa) {
   return (codigo == 200);
 }
 
-// Mantiene al backend al tanto de si la alarma suena. Sin red, queda pendiente.
+//mantiene al backend al tanto de si la alarma suena; sin red queda pendiente
 void sincronizarAlarma() {
   if (alarmaReportadaActiva == sirenaPorAlarma) return;
   if (!redLista()) return;
@@ -713,7 +693,7 @@ void apagarAlarmaLocal(const char* motivo) {
   Serial.println(motivo);
 }
 
-// Se escribe en flash solo cuando cambia (la NVS reparte el desgaste, pero no tiene sentido escribir lo mismo)
+// escribe en flash solo cuando el valor cambia
 void guardarEstadoArmado() {
   if (sistemaArmado != armadoGuardado || !prefs.isKey("armado")) {
     prefs.putBool("armado", sistemaArmado);
@@ -725,7 +705,7 @@ void guardarEstadoArmado() {
   }
 }
 
-// Consulta el estado de armado en el backend (cada INTERVALO_ESTADO_MS)
+//Pregunta al backend si la casa esta armada, hay modo silencioso o alarma remota
 void consultarEstado() {
   if (!redLista()) return;
 
@@ -757,9 +737,9 @@ void consultarEstado() {
           apagarAlarmaLocal("el sistema se desarmo");
         } else if (alarmaRemota) {
           alarmaConfirmada = true;
+        // El backend la tenia activa y ya no: la apagaron desde la app
         } else if (alarmaConfirmada) {
-          // El backend la tenia activa y ya no: la apagaron desde la app. Si aun
-          // no la conocia es solo un desfase del aviso y no se apaga.
+
           apagarAlarmaLocal("apagada desde la aplicacion");
         }
       }
@@ -770,7 +750,7 @@ void consultarEstado() {
   http.end();
 }
 
-// La salida se activa por una alarma en curso o por una prueba manual desde la app
+//sirena y LED: por alarma en curso o prueba manual (parpadea si SALIDA_INTERMITENTE)
 void actualizarSalida() {
   if (sirenaPorAlarma && millis() - tInicioSirena > DURACION_SIRENA_MS) {
     apagarAlarmaLocal("se cumplio el tiempo maximo de sirena");
@@ -785,8 +765,7 @@ void actualizarSalida() {
   digitalWrite(PIN_LED_ESTADO, nivel ? HIGH : LOW);
 }
 
-// Recepcion de nodos (ESP-NOW): corre en la tarea de Wi-Fi y solo copia el paquete a una cola; el ciclo principal lo
-// procesa, porque procesar un evento hace peticiones HTTP.
+// recepcion ESP-NOW: el callback solo copia el paquete y el ciclo principal lo procesa
 const int CAP_COLA_RX = 8;
 PaqueteSensor colaRx[CAP_COLA_RX];
 uint8_t colaRxMac[CAP_COLA_RX][6];
@@ -794,8 +773,7 @@ int8_t colaRxRssi[CAP_COLA_RX];
 volatile int rxEscribir = 0;
 volatile int rxLeer = 0;
 
-// Acepta la peticion de un C3 y le contesta por broadcast con su propia MAC
-// dentro, para que solo ese nodo la tome como suya.
+//Acepta al C3 que pide enlazarse y contesta por broadcast con la MAC de ese C3
 void responderEmparejamiento(const uint8_t* mac, const PaqueteSensor* peticion) {
   if (!emparejando) return;
   if (indicePareado(mac) < 0) {
@@ -814,7 +792,7 @@ void responderEmparejamiento(const uint8_t* mac, const PaqueteSensor* peticion) 
   r.magia[1] = 'R';
   r.version = 1;
   r.tipo = TIPO_RESPUESTA;
-  r.secuencia = peticion->secuencia;   // el C3 comprueba que contesta a SU peticion
+  r.secuencia = peticion->secuencia;
   strncpy(r.nodoId, NODO_ID, sizeof(r.nodoId) - 1);
   snprintf(r.variable, sizeof(r.variable), "%02X%02X%02X%02X%02X%02X",
            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
@@ -822,10 +800,9 @@ void responderEmparejamiento(const uint8_t* mac, const PaqueteSensor* peticion) 
   esp_now_send(MAC_BROADCAST, (const uint8_t*)&r, sizeof(r));
 }
 
-// Los C3 solo escuchan un instante tras transmitir, asi que la respuesta con el estado de armado sale de inmediato desde la
-// recepcion: unicast cifrado y firmada con llave (broadcast sin ella), repitiendo la secuencia para que no sirva una vieja.
+// Contesta de inmediato si la casa esta armada (el C3 solo escucha un instante)
 void responderArmado(const uint8_t* mac, uint32_t secuencia) {
-  if (!armadoConocido) return;   // el C3 conserva su ultimo valor (por defecto, armado)
+  if (!armadoConocido) return;
   PaqueteSensor r;
   memset(&r, 0, sizeof(r));
   r.magia[0] = 'S';
@@ -839,18 +816,19 @@ void responderArmado(const uint8_t* mac, uint32_t secuencia) {
   r.valor = sistemaArmado ? 1 : 0;
   firmarPaquete(&r);
   if (cifradoActivo) {
-    if (!esp_now_is_peer_exist(mac)) return;   // solo nodos emparejados
+    if (!esp_now_is_peer_exist(mac)) return;
     esp_now_send(mac, (const uint8_t*)&r, sizeof(r));
   } else {
     esp_now_send(MAC_BROADCAST, (const uint8_t*)&r, sizeof(r));
   }
 }
 
+//callback: valida firma, filtra nodos no emparejados y encola el paquete
 void guardarPaqueteRx(const uint8_t* mac, const uint8_t* datos, int largo, int rssi) {
   if (largo != (int)sizeof(PaqueteSensor)) return;
   const PaqueteSensor* p = (const PaqueteSensor*)datos;
   if (p->magia[0] != 'S' || p->magia[1] != 'R' || p->version != 1) return;
-  if (!paqueteAutentico(p)) return;   // firma invalida: no se emparejan ni se atienden
+  if (!paqueteAutentico(p)) return;
 
   if (p->tipo == TIPO_EMPAREJAR) { responderEmparejamiento(mac, p); return; }
   if (p->tipo == TIPO_RESPUESTA || p->tipo == TIPO_ARMADO) return;
@@ -862,26 +840,25 @@ void guardarPaqueteRx(const uint8_t* mac, const uint8_t* datos, int largo, int r
   if (p->tipo == TIPO_EVENTO || p->tipo == TIPO_ESTADO || p->tipo == TIPO_HOLA) responderArmado(mac, p->secuencia);
 
   int sig = (rxEscribir + 1) % CAP_COLA_RX;
-  if (sig == rxLeer) return;   // cola llena: el nodo reintentara
+  if (sig == rxLeer) return;
   memcpy(&colaRx[rxEscribir], datos, sizeof(PaqueteSensor));
   memcpy(colaRxMac[rxEscribir], mac, 6);
   colaRxRssi[rxEscribir] = (int8_t)rssi;
   rxEscribir = sig;
 }
 
-// La firma de la funcion de recepcion cambio en IDF 5 (core ESP32 3.x)
+// la firma de este callback cambia desde IDF 5
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
 void alRecibirEspNow(const esp_now_recv_info_t* info, const uint8_t* datos, int largo) {
   guardarPaqueteRx(info->src_addr, datos, largo, info->rx_ctrl ? info->rx_ctrl->rssi : 0);
 }
 #else
 void alRecibirEspNow(const uint8_t* mac, const uint8_t* datos, int largo) {
-  guardarPaqueteRx(mac, datos, largo, 0);   // el core antiguo no da el RSSI
+  guardarPaqueteRx(mac, datos, largo, 0);
 }
 #endif
 
-// Anti-replay: se descartan los reintentos (misma secuencia) y cualquier secuencia MENOR que la ultima aceptada, asi un
-// paquete grabado y reenviado no vale. Al reiniciar el concentrador la tabla queda vacia y se vuelve a aprender.
+//Anti-replay: se descarta la secuencia repetida o menor a la ultima aceptada
 const int MAX_ORIGENES = 8;
 OrigenRemoto origenes[MAX_ORIGENES];
 
@@ -901,11 +878,10 @@ bool esDuplicado(const uint8_t* mac, uint32_t secuencia) {
       return false;
     }
   }
-  return true;   // tabla llena: se descarta en vez de aceptar sin comprobar
+  return true;
 }
 
-// Ultimo estado de cada sensor remoto: el primero se registra sin disparar
-// alarma y sirve para detectar cambios perdidos.
+// Ultimo estado de cada sensor remoto
 EstadoRemoto estadosRemotos[8];
 
 EstadoRemoto* buscarEstado(const char* sensorId) {
@@ -928,15 +904,14 @@ EstadoRemoto* crearEstado(const char* sensorId, int valor) {
   return nullptr;
 }
 
-// Registro automatico de nodos y sensores: cada nodo escuchado y cada sensor declarado se reportan en un POST /nodos/latido
-// (cada 30 s, o enseguida si aparece algo nuevo), asi la app descubre sensores y detecta nodos caidos.
-
+//latido: reporta nodos y sensores (cada 30 s o al ver algo nuevo)
 const unsigned long LATIDO_INTERVALO_MS = 30000;
 
 NodoVisto nodosVistos[MAX_NODOS];
 bool latidoUrgente = false;
 unsigned long tUltimoLatido = 0;
 
+// marca que el nodo sigue vivo
 NodoVisto* tocarNodoVisto(const char* nodoId, int rssi) {
   NodoVisto* libre = nullptr;
   for (int i = 0; i < MAX_NODOS; i++) {
@@ -957,6 +932,7 @@ NodoVisto* tocarNodoVisto(const char* nodoId, int rssi) {
   return libre;
 }
 
+//Memoriza cada sensor nuevo para que la app lo descubra sola
 void recordarSensor(NodoVisto* n, const char* sensorId, const char* variable, const char* zona) {
   if (!n || !sensorId[0]) return;
   for (int i = 0; i < n->numSensores; i++) {
@@ -970,6 +946,7 @@ void recordarSensor(NodoVisto* n, const char* sensorId, const char* variable, co
   latidoUrgente = true;
 }
 
+// POST /nodos/latido con los nodos, sus sensores y hace cuanto hablo cada uno
 void enviarLatidos() {
   if (!redLista()) return;
   tUltimoLatido = millis();
@@ -978,7 +955,6 @@ void enviarLatidos() {
   JsonDocument doc;
   JsonArray lista = doc["nodos"].to<JsonArray>();
 
-  // Sensores conectados directo a este concentrador
   if (NUM_CONTACTOS + NUM_PIRS > 0) {
     JsonObject o = lista.add<JsonObject>();
     o["nodo_id"] = NODO_ID;
@@ -1025,21 +1001,21 @@ void enviarLatidos() {
   Serial.print("[Latido] nodos="); Serial.print(lista.size());
   Serial.print(" codigo="); Serial.println(codigo);
   if (codigo == 401 || codigo == 403) Serial.println("   Token rechazado. Revisa el comando token.");
-  if (codigo != 200) latidoUrgente = false;   // se reintenta en el siguiente intervalo
+  if (codigo != 200) latidoUrgente = false;
 }
 
 void atenderLatidos() {
-  unsigned long espera = latidoUrgente ? 1500 : LATIDO_INTERVALO_MS;   // agrupa varios hallazgos
+  unsigned long espera = latidoUrgente ? 1500 : LATIDO_INTERVALO_MS;
   if (millis() - tUltimoLatido >= espera) enviarLatidos();
 }
 
+//un paquete de un C3: evento (puede disparar alarma) o estado periodico
 void procesarPaqueteRemoto(PaqueteSensor &p, const uint8_t* mac, int rssi) {
   p.nodoId[sizeof(p.nodoId) - 1] = '\0';
   p.sensorId[sizeof(p.sensorId) - 1] = '\0';
   p.variable[sizeof(p.variable) - 1] = '\0';
   p.zona[sizeof(p.zona) - 1] = '\0';
 
-  // Cualquier paquete valido demuestra que el nodo esta vivo
   NodoVisto* nodo = tocarNodoVisto(p.nodoId, rssi);
   if (p.tipo == TIPO_HOLA) return;
 
@@ -1067,20 +1043,22 @@ void procesarPaqueteRemoto(PaqueteSensor &p, const uint8_t* mac, int rssi) {
     return;
   }
 
+  // el primer estado se registra sin alarma; si el contacto cambio, se corrige el evento perdido
   if (p.tipo == TIPO_ESTADO) {
     EstadoRemoto* e = buscarEstado(p.sensorId);
     if (!e) {
-      // Primera vez que se ve el sensor: se registra sin activar alarma
+
       crearEstado(p.sensorId, p.valor);
       procesarEvento(p.variable, p.zona, p.sensorId, p.nodoId, p.valor, false);
     } else if (esContacto && e->valor != p.valor) {
-      // El contacto cambio y el evento se perdio en el camino
+
       e->valor = p.valor;
       procesarEvento(p.variable, p.zona, p.sensorId, p.nodoId, p.valor, p.valor == 1);
     }
   }
 }
 
+//Saca los paquetes de la cola de recepcion
 void atenderRemotos() {
   while (rxLeer != rxEscribir) {
     PaqueteSensor p;
@@ -1093,13 +1071,14 @@ void atenderRemotos() {
   }
 }
 
+// Abre 2 minutos para enlazar C3
 void abrirEmparejamiento() {
   emparejando = true;
   tFinEmparejar = millis() + DURACION_EMPAREJAR_MS;
   Serial.println("[Emparejar] Abierto por 2 minutos. Enciende el C3 (o espera a que busque).");
 }
 
-// Corre en el ciclo principal: guarda en flash y avisa lo que paso en la recepcion
+//guarda y avisa lo ocurrido en la recepcion (corre en el ciclo principal)
 void atenderEmparejamiento() {
   if (nodoNuevo) {
     nodoNuevo = false;
@@ -1142,7 +1121,7 @@ String enmascarar(const String& s, int visibles) {
 
 void imprimirMac(const char* etiqueta) {
   uint8_t mac[6];
-  esp_read_mac(mac, ESP_MAC_WIFI_STA);   // WiFi.macAddress() puede dar ceros al arrancar
+  esp_read_mac(mac, ESP_MAC_WIFI_STA);
   Serial.print(etiqueta);
   Serial.println(macATexto(mac));
 }
@@ -1182,6 +1161,7 @@ void mostrarAyuda() {
   Serial.println("  reiniciar");
 }
 
+// comandos del Monitor Serie
 void ejecutarComando(String linea) {
   linea.trim();
   if (linea.length() == 0) return;
@@ -1296,7 +1276,6 @@ void atenderConsola() {
   }
 }
 
-// Recuerda lo que falta mientras la configuracion este incompleta
 void avisarConfigIncompleta() {
   static unsigned long t = 0;
   if (millis() - t < 30000) return;
@@ -1305,7 +1284,7 @@ void avisarConfigIncompleta() {
   else if (cfgToken.length() == 0) Serial.println("[Config] Falta el token. Escribe: token hv_...");
 }
 
-// Con cifrado, cada C3 emparejado se registra como par cifrado
+//Con cifrado, cada C3 emparejado se registra como par cifrado
 void registrarPares() {
   if (!cifradoActivo) return;
   for (int i = 0; i < numPareados; i++) {
@@ -1315,11 +1294,12 @@ void registrarPares() {
     par.channel = 0;
     par.ifidx = WIFI_IF_STA;
     par.encrypt = true;
-    lmkDeNodo(pareados[i], par.lmk);   // LMK propia de cada nodo
+    lmkDeNodo(pareados[i], par.lmk);
     if (esp_now_add_peer(&par) != ESP_OK) Serial.printf("[ESP-NOW] No se pudo registrar el nodo %d cifrado.\n", i + 1);
   }
 }
 
+// Inicia ESP-NOW con broadcast para emparejar y los pares ya guardados
 void iniciarEspNow() {
   imprimirMac("[MAC] Esta placa (concentrador): ");
 
@@ -1329,7 +1309,6 @@ void iniciarEspNow() {
   }
   if (cifradoActivo) esp_now_set_pmk(pmkDerivada);
 
-  // Par de broadcast: con el se contesta a los C3 que piden emparejarse
   esp_now_peer_info_t bc = {};
   memcpy(bc.peer_addr, MAC_BROADCAST, 6);
   bc.channel = 0;
@@ -1342,6 +1321,7 @@ void iniciarEspNow() {
   Serial.println("[ESP-NOW] Escuchando nodos C3.");
 }
 
+//arranque: pines, configuracion, llave, cola en flash y Wi-Fi
 void setup() {
   Serial.begin(115200);
   delay(300);
@@ -1349,7 +1329,7 @@ void setup() {
   for (int i = 0; i < NUM_CONTACTOS; i++) {
     pinMode(contactos[i].pin, INPUT_PULLUP);
   }
-  // El AM312 maneja su salida activamente: sin resistencias internas
+
   for (int i = 0; i < NUM_PIRS; i++) {
     pinMode(pirs[i].pin, INPUT);
   }
@@ -1388,10 +1368,10 @@ void setup() {
   Serial.println("Escribe ayuda para ver los comandos.");
 }
 
+// ciclo: sensores locales, paquetes de los C3, red, estado y salida
 void loop() {
   atenderConsola();
 
-  // Contactos magneticos con filtrado de rebote
   for (int i = 0; i < NUM_CONTACTOS; i++) {
     Contacto &c = contactos[i];
     int lectura = digitalRead(c.pin);
@@ -1403,7 +1383,7 @@ void loop() {
 
     if ((millis() - c.tCambio) > DEBOUNCE_MS && lectura != c.estable) {
       c.estable = lectura;
-      // Con pull-up, circuito abierto = el iman se separo = puerta abierta
+
       int valor = (c.estable == HIGH) ? 1 : 0;
       procesarEvento("estado_puerta", c.zona, c.sensorId, NODO_ID, valor, valor == 1);
     }
@@ -1411,8 +1391,7 @@ void loop() {
 
   if (NUM_PIRS > 0) {
     if (!pirListo) {
-      // Las interrupciones se activan al terminar la estabilizacion para que el
-      // arranque del sensor no cuente como evento
+
       if (millis() >= PIR_ESTABILIZACION_MS) {
         pirListo = true;
         for (int i = 0; i < NUM_PIRS; i++) {
@@ -1431,7 +1410,7 @@ void loop() {
     } else {
       for (int i = 0; i < NUM_PIRS; i++) {
         Pir &p = pirs[i];
-        // Respaldo por sondeo por si la interrupcion no se dispara
+
         int lect = digitalRead(p.pin);
         if (lect == HIGH && p.previa == LOW) p.pulso = true;
         p.previa = lect;

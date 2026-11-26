@@ -1,14 +1,7 @@
-// Cliente ONVIF minimo: solo lo necesario para recibir eventos por PullPoint (GetSystemDateAndTime,
-// GetServices/GetCapabilities, GetEventProperties, CreatePullPointSubscription, PullMessages,
-// Renew y Unsubscribe).
-// La camara esta detras del ESP32 (NAT) y sus respuestas traen su direccion interna (192.168.x.x): se
-// reescriben al host y puerto alcanzables (el del tunel), salvo wsa:To, que conserva la original.
-// La autenticacion es WS-Security con PasswordDigest, que depende de la hora de la camara: se corrige
-// con la diferencia medida con GetSystemDateAndTime.
-
 const crypto = require('crypto');
 const { XMLParser } = require('fast-xml-parser');
 
+// Espacios de nombres SOAP de ONVIF
 const NS = {
   s: 'http://www.w3.org/2003/05/soap-envelope',
   tds: 'http://www.onvif.org/ver10/device/wsdl',
@@ -30,10 +23,10 @@ const NS_EVENTOS = 'http://www.onvif.org/ver10/events/wsdl';
 class ErrorOnvif extends Error {
   constructor(mensaje, { tipo = 'error', http = null, falla = null, causa = null, transitorio = false } = {}) {
     super(mensaje);
-    this.causa = causa;            // codigo de red de Node, por ejemplo UND_ERR_SOCKET
-    this.transitorio = transitorio; // corte de conexion inmediato: vale la pena repetir la misma peticion
+    this.causa = causa;
+    this.transitorio = transitorio;
     this.name = 'ErrorOnvif';
-    this.tipo = tipo;      // 'red' | 'http' | 'credenciales' | 'falla' | 'suscripcion_expirada' | 'formato'
+    this.tipo = tipo;
     this.http = http;
     this.falla = falla;
   }
@@ -53,8 +46,9 @@ const esc = (t) => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replac
 const texto = (n) => (n == null ? '' : typeof n === 'object' ? String(n['#text'] ?? '') : String(n));
 const lista = (n) => (n == null ? [] : Array.isArray(n) ? n : [n]);
 
+//cliente SOAP minimo de ONVIF: hora, eventos y suscripcion
 class ClienteOnvif {
-  // cfg: { host, puerto, usuario, clave, timeoutMs, registroXml, fetch }
+
   constructor(cfg) {
     this.host = cfg.host;
     this.puerto = cfg.puerto || 2020;
@@ -63,11 +57,10 @@ class ClienteOnvif {
     this.timeoutMs = cfg.timeoutMs || 10000;
     this.registroXml = cfg.registroXml || null;
     this._fetch = cfg.fetch || fetch;
-    this.desfaseMs = 0;                          // hora de la camara menos hora local
+    this.desfaseMs = 0;
     this.urlDispositivo = `http://${this.host}:${this.puerto}/onvif/device_service`;
   }
 
-  /** Cambia host y puerto de una URL por los alcanzables; conserva ruta y consulta. */
   reescribir(url) {
     try {
       const u = new URL(url);
@@ -77,6 +70,7 @@ class ClienteOnvif {
     }
   }
 
+  // WS-Security UsernameToken con digest (nonce + hora + clave)
   _seguridad() {
     if (!this.usuario) return '';
     const nonce = crypto.randomBytes(16);
@@ -105,8 +99,7 @@ class ClienteOnvif {
     try {
       r = await this._fetch(url, {
         method: 'POST',
-        // Connection: close porque el servidor HTTP de la camara cierra el socket tras cada
-        // respuesta; reutilizarlo hacia fallar la peticion siguiente ("fetch failed").
+
         headers: { 'Content-Type': `application/soap+xml; charset=utf-8${accion ? `; action="${accion}"` : ''}`, 'Connection': 'close' },
         body: sobre,
         signal: AbortSignal.timeout(timeoutMs)
@@ -121,7 +114,7 @@ class ClienteOnvif {
     if (this.registroXml) this.registroXml('<-', `${url} [HTTP ${r.status}]`, crudo);
 
     let doc = null;
-    try { doc = analizador.parse(crudo); } catch (e) { /* se maneja abajo */ }
+    try { doc = analizador.parse(crudo); } catch (e) {  }
     const cuerpoResp = doc && doc.Envelope && doc.Envelope.Body;
     const falla = cuerpoResp && cuerpoResp.Fault;
 
@@ -143,7 +136,7 @@ class ClienteOnvif {
     return cuerpoResp;
   }
 
-  /** Mide la diferencia de reloj con la camara. Sin autenticacion. */
+  //Diferencia de reloj con la camara (sin autenticacion)
   async horaCamara() {
     const t0 = Date.now();
     const b = await this._soap(this.urlDispositivo, `<tds:GetSystemDateAndTime xmlns:tds="${NS.tds}"/>`, { autenticar: false });
@@ -155,7 +148,6 @@ class ClienteOnvif {
     return { camaraMs, desfaseMs: this.desfaseMs };
   }
 
-  /** Direccion del servicio de eventos, ya reescrita a la alcanzable. */
   async direccionEventos() {
     let original = null;
     try {
@@ -166,7 +158,7 @@ class ClienteOnvif {
       if (ev) original = texto(ev.XAddr);
     } catch (e) {
       if (e.tipo === 'credenciales') throw e;
-      // Algunas camaras no implementan GetServices: se prueba GetCapabilities
+
     }
     if (!original) {
       const b = await this._soap(this.urlDispositivo,
@@ -178,7 +170,6 @@ class ClienteOnvif {
     return { original, url: this.reescribir(original) };
   }
 
-  /** Lista de topics que la camara publica (por ejemplo "RuleEngine/PeopleDetector/People"). */
   async propiedadesEventos(urlEventos, direccionOriginal) {
     const b = await this._soap(urlEventos, `<tev:GetEventProperties xmlns:tev="${NS.tev}"/>`,
       { accion: ACCION.propiedades, para: direccionOriginal || urlEventos });
@@ -199,7 +190,7 @@ class ClienteOnvif {
     return topics;
   }
 
-  /** Crea la suscripcion. Devuelve la direccion alcanzable y la original. */
+  // Crea la suscripcion de eventos; devuelve la direccion alcanzable
   async crearSuscripcion(urlEventos, direccionOriginal, segundos) {
     const b = await this._soap(urlEventos,
       `<tev:CreatePullPointSubscription xmlns:tev="${NS.tev}"><tev:InitialTerminationTime>PT${Math.round(segundos)}S</tev:InitialTerminationTime></tev:CreatePullPointSubscription>`,
@@ -211,7 +202,7 @@ class ClienteOnvif {
     return { original: dir, url: this.reescribir(dir) };
   }
 
-  /** Espera mensajes. Con long polling la camara responde al llegar uno o al vencer el tiempo. */
+  //long polling: la camara responde al llegar un evento o al vencer el tiempo
   async extraer(sus, { esperaS = 20, limite = 20 } = {}) {
     const b = await this._soap(sus.url,
       `<tev:PullMessages xmlns:tev="${NS.tev}"><tev:Timeout>PT${Math.round(esperaS)}S</tev:Timeout><tev:MessageLimit>${limite}</tev:MessageLimit></tev:PullMessages>`,
@@ -231,13 +222,11 @@ class ClienteOnvif {
     try {
       await this._soap(sus.url, `<wsnt:Unsubscribe xmlns:wsnt="${NS.wsnt}"/>`,
         { accion: ACCION.cancelar, para: sus.original, timeoutMs: 4000 });
-    } catch (e) { /* mejor esfuerzo: si la camara no responde, la suscripcion caduca sola */ }
+    } catch (e) {  }
   }
 }
 
-// Convierte un NotificationMessage en { topic, utc, operacion, fuente, regla, datos, detector, valor }.
-// detector y valor salen del nombre del dato (IsPeople / IsMotion), no del topic, porque los topics
-// pueden truncarse o variar entre firmwares.
+// devuelve { detector, valor, ... } segun IsPeople / IsMotion
 function interpretarNotificacion(n) {
   const topic = texto(n.Topic).trim();
   const interno = n.Message && n.Message.Message;

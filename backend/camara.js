@@ -1,9 +1,5 @@
-// Camara de la vivienda (ESP32 con OV5640). Esta detras del router de la casa, asi que es ella
-// quien pregunta: GET /camara/tarea?espera=20 queda abierta hasta 20 s y se contesta en cuanto
-// aparece una tarea (foto o vista en vivo), sin ESP-NOW.
-// Las fotos se guardan en disco con topes de dias y espacio (el disco del VPS es lo mas escaso);
-// la vista en vivo solo retransmite el ultimo cuadro. Las imagenes llegan como image/jpeg crudo.
-
+// Camara de la vivienda (Mercusys MC210 por RTSP/ONVIF): fotos, vista en vivo y avisos por alarma
+//el agente (camara_rtsp.js) pregunta por tareas; el backend nunca llama a la camara
 const crypto = require('crypto');
 const fs = require('fs');
 const fsp = fs.promises;
@@ -16,33 +12,34 @@ const { exigirMiembro, autenticarDispositivo, rechazarDispositivo, quien, limpia
 
 const num = (v, def) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : def);
 
+// fotos en disco con topes de dias y espacio (el disco del VPS es lo mas escaso)
 const DIR_FOTOS = process.env.FOTOS_DIR || path.join(__dirname, 'datos', 'fotos');
-const FOTOS_DIAS = num(process.env.FOTOS_DIAS, 14);                       // cuanto se conservan
-const FOTOS_MB_VIVIENDA = num(process.env.FOTOS_MB_VIVIENDA, 300);        // tope por vivienda
-const FOTOS_MB_TOTAL = num(process.env.FOTOS_MB_TOTAL, 1500);             // tope de todo el servidor
-const FOTOS_MIN_LIBRE_MB = num(process.env.FOTOS_MIN_LIBRE_MB, 1500);     // no guarda si queda menos libre
-const FOTO_MAX_BYTES = num(process.env.FOTO_MAX_KB, 1024) * 1024;         // por imagen
-const CUADRO_MAX_BYTES = num(process.env.CUADRO_MAX_KB, 150) * 1024;      // por cuadro en vivo
-const VIVO_SESION_MAX_S = num(process.env.VIVO_SESION_MAX_S, 300);        // 5 min por sesion
-const VIVO_DIA_MAX_MIN = num(process.env.VIVO_DIA_MAX_MIN, 60);           // 60 min por dia
-const RAFAGA_ALARMA = num(process.env.CAMARA_RAFAGA, 3);                  // fotos por alarma
-const CAMARA_EN_LINEA_S = 60;                                             // sin consultar mas de esto = desconectada
+const FOTOS_DIAS = num(process.env.FOTOS_DIAS, 14);
+const FOTOS_MB_VIVIENDA = num(process.env.FOTOS_MB_VIVIENDA, 300);
+const FOTOS_MB_TOTAL = num(process.env.FOTOS_MB_TOTAL, 1500);
+const FOTOS_MIN_LIBRE_MB = num(process.env.FOTOS_MIN_LIBRE_MB, 1500);
+const FOTO_MAX_BYTES = num(process.env.FOTO_MAX_KB, 1024) * 1024;
+const CUADRO_MAX_BYTES = num(process.env.CUADRO_MAX_KB, 150) * 1024;
+const VIVO_SESION_MAX_S = num(process.env.VIVO_SESION_MAX_S, 300);
+const VIVO_DIA_MAX_MIN = num(process.env.VIVO_DIA_MAX_MIN, 60);
+const RAFAGA_ALARMA = num(process.env.CAMARA_RAFAGA, 3);
+const CAMARA_EN_LINEA_S = 60;
 const ESPERA_MAX_S = 25;
 
 let notificarFn = null;
 let registrarAccionFn = null;
 let notificarFotoFn = null;
 
-// Enlaces firmados (HMAC, caducidad corta, validos solo para esa foto) para mostrarla en una
-// notificacion push, porque el sistema descarga la imagen sin sesion. El secreto se genera al
-// arrancar: tras un reinicio los enlaces pendientes dejan de valer.
+//Enlaces firmados (HMAC, caducidad corta, solo para esa foto): la notificacion push baja la imagen sin sesion
 const SECRETO_FIRMA = crypto.randomBytes(32);
 const FIRMA_TTL_S = 15 * 60;
+// Devuelve "caducidad.firma" para el id de la foto
 function firmarFoto(id) {
   const exp = Math.floor(Date.now() / 1000) + FIRMA_TTL_S;
   const sig = crypto.createHmac('sha256', SECRETO_FIRMA).update(`${id}.${exp}`).digest('base64url');
   return `${exp}.${sig}`;
 }
+//comprueba caducidad y firma en tiempo constante
 function firmaValida(id, t) {
   const [exp, sig] = String(t || '').split('.');
   if (!exp || !sig || Number(exp) < Date.now() / 1000) return false;
@@ -51,15 +48,18 @@ function firmaValida(id, t) {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-const esperando = new Map();   // viviendaId -> Set de { res, timer, camaraId }
-const vivos = new Map();       // viviendaId -> { tareaId, sesionId, inicio, clientes:Set, cuadro, ultimoCliente }
-const ultimaAuto = new Map();  // viviendaId -> instante de la ultima foto automatica
+// consultas abiertas (long polling) por vivienda
+const esperando = new Map();
+//Sesion de vista en vivo por vivienda: solo se retransmite el ultimo cuadro
+const vivos = new Map();
+const ultimaAuto = new Map();
 
+// Verifica la cabecera JPEG (FF D8 FF) antes de guardar
 const esJpeg = (b) => Buffer.isBuffer(b) && b.length > 4 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff;
 const rutaFoto = (id) => path.join(DIR_FOTOS, String(Math.floor(id / 1000)), `${id}.jpg`);
 
 async function borrarArchivo(id) {
-  try { await fsp.unlink(rutaFoto(id)); } catch (e) { /* ya no existia */ }
+  try { await fsp.unlink(rutaFoto(id)); } catch (e) {  }
 }
 
 async function borrarFotos(ids) {
@@ -72,10 +72,11 @@ async function espacioLibreMB() {
     const s = await fsp.statfs(DIR_FOTOS);
     return (s.bavail * s.bsize) / 1048576;
   } catch (e) {
-    return Infinity;   // si no se puede medir, no se bloquea
+    return Infinity;
   }
 }
 
+//en linea = consulto hace menos de CAMARA_EN_LINEA_S
 async function camaraEnLinea(viviendaId) {
   const r = await pool.query(
     `SELECT camara_id, ultimo_visto FROM camaras
@@ -84,10 +85,11 @@ async function camaraEnLinea(viviendaId) {
   return r.rowCount ? r.rows[0] : null;
 }
 
+// contesta la consulta abierta en cuanto aparece una tarea
 function despertarCamara(viviendaId) {
   const grupo = esperando.get(viviendaId);
   if (!grupo || grupo.size === 0) return;
-  // Una sola camara atiende cada tarea
+
   const primera = grupo.values().next().value;
   grupo.delete(primera);
   clearTimeout(primera.timer);
@@ -103,8 +105,7 @@ async function crearTarea(viviendaId, tipo, { motivo = null, sensorId = null, ca
   return r.rows[0].id;
 }
 
-// Solicitud automatica por una alarma o deteccion de la camara (usuario = 'evento'). No espera ni
-// falla: la alerta nunca depende de la camara. No hace nada si no hay camara o se pidio una foto hace poco.
+//Foto automatica por alarma o deteccion: no espera ni falla, la alerta no depende de la camara
 async function solicitarFotoAlarma(viviendaId, motivo, sensorId, opciones = {}) {
   try {
     if (Date.now() - (ultimaAuto.get(viviendaId) || 0) < 15000) return;
@@ -120,7 +121,7 @@ async function solicitarFotoAlarma(viviendaId, motivo, sensorId, opciones = {}) 
   }
 }
 
-// Cancela las tareas de foto que nadie atendio, para que no se tomen fotos viejas
+// Cancela tareas que nadie atendio para no tomar fotos viejas
 async function caducarTareas() {
   await pool.query(
     `UPDATE tareas_camara SET terminada_en = NOW()
@@ -155,13 +156,13 @@ async function cerrarVivo(viviendaId, motivo) {
   const v = vivos.get(viviendaId);
   if (!v) return;
   vivos.delete(viviendaId);
-  for (const c of v.clientes) { try { c.end(); } catch (e) { /* ya cerrado */ } }
+  for (const c of v.clientes) { try { c.end(); } catch (e) {  } }
   await pool.query('UPDATE tareas_camara SET terminada_en = NOW() WHERE id = $1 AND terminada_en IS NULL', [v.tareaId]).catch(() => {});
   await pool.query('UPDATE sesiones_vivo SET fin = NOW() WHERE id = $1', [v.sesionId]).catch(() => {});
   console.log(`Vista en vivo cerrada en ${viviendaId}: ${motivo}`);
 }
 
-// Cierra por tiempo, o por falta de espectadores
+//cierra la vista en vivo por tiempo o por falta de espectadores
 function vigilarVivos() {
   const ahora = Date.now();
   for (const [id, v] of vivos) {
@@ -170,7 +171,7 @@ function vigilarVivos() {
   }
 }
 
-// Aplica los topes: borra lo mas antiguo de la vivienda hasta que quepa la imagen y luego lo mas antiguo del servidor.
+// aplica los topes: borra lo mas antiguo de la vivienda y luego del servidor
 async function hacerEspacio(viviendaId, bytesNuevos) {
   const limiteV = FOTOS_MB_VIVIENDA * 1048576;
   const ids = [];
@@ -190,6 +191,7 @@ async function hacerEspacio(viviendaId, bytesNuevos) {
   }
 }
 
+//Borra fotos por antiguedad y por tope de espacio, y limpia tareas y sesiones viejas
 async function mantenimiento() {
   try {
     const caducas = await pool.query(
@@ -236,6 +238,7 @@ async function iniciar() {
   console.log(`Camara lista. Fotos en ${DIR_FOTOS} (se conservan ${FOTOS_DIAS} dias, tope ${FOTOS_MB_VIVIENDA} MB por vivienda).`);
 }
 
+// Rutas de la camara: el agente usa /camara/tarea, /foto y /cuadro; la app el resto
 function montarRutas(app, ganchos = {}) {
   notificarFn = ganchos.notificar;
   registrarAccionFn = ganchos.registrarAccion;
@@ -243,7 +246,7 @@ function montarRutas(app, ganchos = {}) {
 
   const cuerpoCrudo = (limite) => express.raw({ type: ['image/jpeg', 'application/octet-stream'], limit: limite });
 
-  // "espera": segundos que la peticion queda abierta esperando una tarea.
+  //long polling: queda abierta hasta que haya una tarea o venza la espera
   app.get('/camara/tarea', async (req, res) => {
     const disp = await autenticarDispositivo(req).catch(() => null);
     if (!disp) return rechazarDispositivo(res);
@@ -274,7 +277,7 @@ function montarRutas(app, ganchos = {}) {
         const g = esperando.get(viviendaId);
         if (g) g.delete(espero);
       });
-      // Se renueva la presencia mientras espera, para que no parezca desconectada
+
       espero.latido = setInterval(() => {
         if (res.writableEnded || res.destroyed) return clearInterval(espero.latido);
         pool.query('UPDATE camaras SET ultimo_visto = NOW() WHERE vivienda_id = $1 AND camara_id = $2', [viviendaId, camaraId]).catch(() => {});
@@ -285,7 +288,7 @@ function montarRutas(app, ganchos = {}) {
     }
   });
 
-  // Solo se aceptan fotos de una tarea abierta de esta vivienda, para que un token filtrado no llene el disco.
+  // recibe el JPEG crudo del agente (con tope de bytes)
   app.post('/camara/foto', cuerpoCrudo(FOTO_MAX_BYTES), async (req, res) => {
     const disp = await autenticarDispositivo(req).catch(() => null);
     if (!disp) return rechazarDispositivo(res);
@@ -326,8 +329,6 @@ function montarRutas(app, ganchos = {}) {
         throw e;
       }
 
-      // La primera foto de una alarma se manda en una notificacion sin esperar el resto de la rafaga.
-      // 'evento' es una deteccion de la camara (persona o movimiento): mismo mecanismo, otro texto.
       if ((tarea.usuario === 'alarma' || tarea.usuario === 'evento') && tarea.tomadas === 0 && notificarFotoFn) {
         Promise.resolve(notificarFotoFn(viviendaId, id, firmarFoto(id), tarea)).catch((e) => console.error('Push con foto:', e.message));
       }
@@ -354,7 +355,7 @@ function montarRutas(app, ganchos = {}) {
     v.cuadro = imagen;
     const cabecera = Buffer.from(`--cuadro\r\nContent-Type: image/jpeg\r\nContent-Length: ${imagen.length}\r\n\r\n`);
     for (const c of v.clientes) {
-      // Si un espectador va lento se salta el cuadro en vez de acumularlos en memoria
+
       if (c.writableNeedDrain) continue;
       c.write(cabecera); c.write(imagen); c.write('\r\n');
     }
@@ -413,6 +414,7 @@ function montarRutas(app, ganchos = {}) {
     }
   });
 
+  //Foto con sesion o con enlace firmado (para la notificacion)
   app.get('/fotos/:id/imagen', async (req, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id)) return res.status(400).json({ ok: false, mensaje: 'Identificador invalido.' });
@@ -437,7 +439,7 @@ function montarRutas(app, ganchos = {}) {
     try {
       const r = await pool.query('SELECT vivienda_id FROM fotos WHERE id = $1', [id]);
       if (!r.rowCount) return res.status(404).json({ ok: false, mensaje: 'Foto no encontrada.' });
-      // Las fotos son evidencia: solo un propietario puede borrarlas
+
       if (!(await exigirMiembro(req, res, r.rows[0].vivienda_id, 'propietario'))) return;
       await pool.query('DELETE FROM fotos WHERE id = $1', [id]);
       await borrarArchivo(id);
@@ -448,6 +450,7 @@ function montarRutas(app, ganchos = {}) {
     }
   });
 
+  // Abre la vista en vivo respetando los topes por sesion y por dia
   app.post('/camara/vivo/iniciar', async (req, res) => {
     const viviendaId = req.body && req.body.vivienda_id;
     if (!(await exigirMiembro(req, res, viviendaId))) return;
@@ -478,7 +481,6 @@ function montarRutas(app, ganchos = {}) {
     res.json({ ok: true });
   });
 
-  // Flujo MJPEG (multipart/x-mixed-replace): el navegador lo muestra con una etiqueta <img>.
   app.get('/camara/vivo', async (req, res) => {
     const viviendaId = req.query.vivienda_id;
     if (!(await exigirMiembro(req, res, viviendaId))) return;

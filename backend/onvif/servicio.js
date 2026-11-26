@@ -1,28 +1,18 @@
-// Servicio ONVIF de una camara: mantiene una suscripcion PullPoint con long polling y pasa los mensajes
-// al motor de estados. Un solo bucle por camara (nunca dos PullMessages a la vez). Renueva la suscripcion
-// a la mitad de su duracion, se recupera de errores con esperas crecientes, avisa al motor cuando se pierde
-// o se recupera la conexion y nunca abre el video.
-
 const { ClienteOnvif, ErrorOnvif } = require('./cliente');
 
 const TOPICS_ESPERADOS = ['RuleEngine/PeopleDetector/People', 'RuleEngine/CellMotionDetector/Motion'];
 
 const esperar = (ms, senal) => new Promise((res) => {
   if (senal && senal.aborted) return res();
-  // El listener se retira al terminar: si no, cada espera deja uno pegado a la senal (fuga)
+
   const fin = () => { clearTimeout(t); if (senal) senal.removeEventListener('abort', fin); res(); };
   const t = setTimeout(fin, ms);
   if (senal) senal.addEventListener('abort', fin, { once: true });
 });
 
+// Mantiene viva la suscripcion ONVIF y reconecta si se cae
 class ServicioOnvif {
-  /**
-   * @param {object} cfg
-   *   camaraId, host, puerto, usuario, clave,
-   *   suscripcionS (duracion de la suscripcion), esperaS (long polling),
-   *   esperaMinReconexionMs, esperaMaxReconexionMs, registroXml, cliente (para pruebas)
-   * @param {object} deps { motor, log, ahora }
-   */
+
   constructor(cfg, deps) {
     this.cfg = {
       suscripcionS: 60, esperaS: 20, esperaMinReconexionMs: 1000, esperaMaxReconexionMs: 30000, ...cfg
@@ -58,6 +48,7 @@ class ServicioOnvif {
     this.corriendo = false;
   }
 
+  //bucle: conecta y escucha; si falla, reintenta con una espera que se duplica (con tope)
   async _lazoPrincipal() {
     let espera = this.cfg.esperaMinReconexionMs;
     while (!this.parar.signal.aborted) {
@@ -77,7 +68,7 @@ class ServicioOnvif {
         if (!this.parar.signal.aborted) this.log('aviso', 'Conexion ONVIF perdida: el estado de la camara pasa a desconocido.');
       }
       if (this.parar.signal.aborted) break;
-      // Si estuvo estable un buen rato, se empieza de nuevo con una espera corta
+
       if (this.ahora() - inicio > 30000) espera = this.cfg.esperaMinReconexionMs;
       this.log('info', `Reintentando la conexion ONVIF en ${Math.round(espera / 100) / 10} s.`);
       await esperar(espera, this.parar.signal);
@@ -85,6 +76,7 @@ class ServicioOnvif {
     }
   }
 
+  // lee hora y topics de la camara (solo informativo) y crea la suscripcion
   async _conectar() {
     const c = this.cliente;
     await c.horaCamara();
@@ -101,7 +93,7 @@ class ServicioOnvif {
         this.log('info', `Topics de la camara verificados: ${TOPICS_ESPERADOS.join(', ')}.`);
       }
     } catch (e) {
-      // GetEventProperties es solo informativo: si falla, se intenta suscribir igual
+
       this.log('aviso', `No se pudieron leer los topics de la camara: ${e.message}`);
     }
 
@@ -115,6 +107,7 @@ class ServicioOnvif {
     return sus;
   }
 
+  //Pide mensajes y renueva la suscripcion antes de que venza
   async _escuchar(sus) {
     let cortes = 0;
     while (!this.parar.signal.aborted) {
@@ -129,12 +122,10 @@ class ServicioOnvif {
         mensajes = await this.cliente.extraer(sus, { esperaS: this.cfg.esperaS });
         cortes = 0;
       } catch (e) {
-        // La camara a veces cierra el socket en mitad de una espera. La suscripcion sigue viva:
-        // se repite la misma espera sin declarar la camara desconocida ni crear otra suscripcion.
+
         if (this.parar.signal.aborted) return;
         if (!(e instanceof ErrorOnvif && e.transitorio)) throw e;
-        // La MC210 no contesta con una lista vacia cuando se agota la espera: cierra el socket.
-        // Si el corte llega justo al vencer el tiempo pedido, es una espera vacia normal.
+
         if (this.ahora() - t0 >= this.cfg.esperaS * 1000 * 0.9) {
           this.estadoInfo.esperasVencidas++;
           cortes = 0;
@@ -152,7 +143,7 @@ class ServicioOnvif {
         this.estadoInfo.ultimoMensajeMs = this.ahora();
         this.motor.procesar(this.cfg.camaraId, m, this.ahora());
       }
-      // Hay camaras que ignoran el tiempo de espera y responden al instante: no se las satura
+
       if (!mensajes.length && this.ahora() - t0 < 300) await esperar(500, this.parar.signal);
     }
   }

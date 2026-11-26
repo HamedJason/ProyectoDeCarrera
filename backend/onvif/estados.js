@@ -1,34 +1,8 @@
-// Motor de estados de los eventos ONVIF (personas y movimiento). Logica pura: sin conexiones, base de
-// datos ni temporizadores. Recibe mensajes ya interpretados y avisa por callbacks:
-//   alEvento (cada transicion real), alAlerta (una subida que merece avisar al residente),
-//   alDiagnostico (todo lo que se descarta o se espera).
-//
-// No se mira PropertyOperation: la MC210 manda siempre "Initialized" aunque el valor cambie, asi que se
-// comparan valores sucesivos de cada clave (IsPeople / IsMotion).
-//
-// Reglas:
-//   - El estado es independiente por camara, detector y fuente/regla.
-//   - El primer mensaje de cada clave tras conectar es sincronizacion (se guarda, sin evento ni alerta),
-//     pero solo dentro de una ventana corta tras suscribirse (ventanaSyncMs). Fuera de ella, un primer
-//     true es una persona que acaba de entrar y cuenta como subida; un primer false solo se anota.
-//   - Solo cuenta un cambio de valor; un mensaje repetido se ignora.
-//   - Entre alertas del mismo tipo hay un tiempo minimo, el cooldown.
-//   - Al perder la conexion el estado pasa a "desconocido", no a "sin personas".
-//   - Una persona produce tambien IsMotion=true: solo se avisa una vez.
-
 const DETECTORES = ['persona', 'movimiento'];
 
+// Convierte los eventos crudos en alertas con enfriamiento entre ellas
 class MotorEventos {
-  /**
-   * @param {object} opc
-   * @param {number} opc.cooldownPersonaMs     tiempo minimo entre alertas de persona
-   * @param {number} opc.cooldownMovimientoMs  tiempo minimo entre alertas de movimiento
-   * @param {number} opc.dedupMs               espera antes de alertar un movimiento, por si llega una persona
-   * @param {number} opc.ventanaSyncMs         ventana en que el primer mensaje de una clave es sincronizacion
-   * @param {function} opc.alEvento
-   * @param {function} opc.alAlerta
-   * @param {function} opc.alDiagnostico
-   */
+
   constructor(opc = {}) {
     this.cooldownPersonaMs = opc.cooldownPersonaMs ?? 60000;
     this.cooldownMovimientoMs = opc.cooldownMovimientoMs ?? 120000;
@@ -46,9 +20,9 @@ class MotorEventos {
       c = {
         conectado: false,
         inicioSyncMs: 0,
-        claves: new Map(),        // "detector|fuente|regla" -> { valor, desde }
+        claves: new Map(),
         ultAlerta: { persona: -Infinity, movimiento: -Infinity },
-        pendienteMov: null,       // { dueMs, mensaje }
+        pendienteMov: null,
         repetidos: 0
       };
       this.camaras.set(camaraId, c);
@@ -65,7 +39,6 @@ class MotorEventos {
     this.alDiagnostico({ tipo: 'conectado', camaraId });
   }
 
-  /** Se perdio la conexion: se olvida lo que se sabia y se cancela lo pendiente. */
   desconectar(camaraId) {
     const c = this._cam(camaraId);
     const eraConectado = c.conectado;
@@ -75,8 +48,7 @@ class MotorEventos {
     if (eraConectado) this.alDiagnostico({ tipo: 'desconectado', camaraId });
   }
 
-  // m: { detector:'persona'|'movimiento', valor:boolean, topic, utc, operacion, fuente, regla }
-  // ahoraMs: instante de llegada (reloj del servidor, no el de la camara).
+  //descarta formato invalido, sincronizacion inicial y repetidos; solo pasan los cambios reales
   procesar(camaraId, m, ahoraMs) {
     const c = this._cam(camaraId);
     if (!DETECTORES.includes(m.detector) || typeof m.valor !== 'boolean') {
@@ -101,7 +73,7 @@ class MotorEventos {
         this.alDiagnostico({ tipo: 'primer_valor_falso', camaraId, clave });
         return;
       }
-      // Primer valor true fuera de la ventana: subida real
+
     } else if (previo.valor === m.valor) {
       c.repetidos++;
       this.alDiagnostico({ tipo: 'repetido', camaraId, clave, valor: m.valor, operacion: m.operacion });
@@ -118,6 +90,7 @@ class MotorEventos {
     if (m.valor) this._subida(camaraId, c, m, ahoraMs);
   }
 
+  // la persona avisa al instante; el movimiento espera dedupMs por si llega una persona
   _subida(camaraId, c, m, ahoraMs) {
     if (m.detector === 'persona') {
       if (c.pendienteMov) {
@@ -145,11 +118,11 @@ class MotorEventos {
       this.alDiagnostico({ tipo: 'cooldown', camaraId, detector: 'movimiento' });
       return;
     }
-    // Se espera dedupMs: si en ese tiempo llega una persona, este movimiento no avisa
+
     c.pendienteMov = { dueMs: ahoraMs + this.dedupMs, mensaje: m };
   }
 
-  /** Debe llamarse con frecuencia (cada segundo basta): libera los movimientos que esperaban. */
+  //Llamar cada segundo: libera los movimientos que esperaban
   tick(ahoraMs) {
     for (const [camaraId, c] of this.camaras) {
       const p = c.pendienteMov;
@@ -171,7 +144,6 @@ class MotorEventos {
     return false;
   }
 
-  // Un detector es null (desconocido) si no hay conexion o aun no llego ningun valor suyo.
   estado(camaraId) {
     const c = this.camaras.get(camaraId);
     if (!c || !c.conectado) return { conectado: false, persona: null, movimiento: null };

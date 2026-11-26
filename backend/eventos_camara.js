@@ -1,17 +1,4 @@
-// Eventos de la camara (ONVIF): personas y movimiento detectados por la propia camara, sin procesar video aqui.
-// Une el servicio ONVIF (onvif/servicio.js), el motor de estados (onvif/estados.js) y el resto del backend
-// (base de datos, avisos y foto de evidencia). Sin ONVIF_ACTIVO=1 no hace nada.
-//
-// Politica por omision, ajustable con variables de entorno:
-//   - Todo cambio real queda en eventos_camara. Solo avisan las personas (ONVIF_ALERTAR=persona) y solo con
-//     el sistema armado (ONVIF_SOLO_ARMADO=1): con alguien en casa una persona en el encuadre es lo normal.
-//   - La sirena no suena salvo con ONVIF_SIRENA=movimiento o persona y el sistema armado: se marca la alarma
-//     y suena la salida audible ONVIF_SIRENA_S segundos (ver activarAlarmaCamara en server.js).
-//     Una persona cuenta tambien como movimiento.
-//   - Combinacion recomendada: ONVIF_SIRENA=persona y ONVIF_ALERTAR=persona,movimiento (el movimiento solo
-//     avisa, como maximo una vez cada ONVIF_COOLDOWN_MOVIMIENTO_S).
-//   - ONVIF_RETARDO_SALIDA_S: tras armar no se avisa ni suena nada, para no disparar con el residente saliendo.
-
+// Eventos de la camara (persona y movimiento via ONVIF): avisan y piden foto
 const { pool } = require('./db');
 const auth = require('./auth');
 const { exigirMiembro } = auth;
@@ -21,6 +8,7 @@ const { crearRegistroXml } = require('./onvif/registro_xml');
 
 const num = (v, def) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : def);
 
+//configuracion desde variables de entorno
 function leerConfig(env = process.env) {
   const alertar = String(env.ONVIF_ALERTAR || 'persona').split(',').map((x) => x.trim()).filter(Boolean);
   return {
@@ -48,17 +36,18 @@ function leerConfig(env = process.env) {
   };
 }
 
+// textos del aviso por tipo; un movimiento suelto no suena la alarma, solo avisa
 const TEXTOS = {
   persona: { titulo: 'Persona detectada', cuerpo: 'La camara detecto una persona', etiquetas: ['bust_in_silhouette'] },
   movimiento: { titulo: 'Movimiento detectado', cuerpo: 'La camara detecto movimiento', etiquetas: ['eyes'],
-                // Un movimiento suelto no suena la alarma: se avisa para que el residente mire la camara y juzgue
+
                 sugerencia: 'Abre la app para ver la camara y revisar si es algo serio.' }
 };
 
 let servicio = null;
 let cfgActual = null;
 
-// Recibe del backend lo que necesita para avisar y pedir la foto, para no depender de server.js.
+//Recibe del backend lo que necesita para avisar y pedir la foto, sin depender de server.js
 function iniciar({ notificar, solicitarFoto, activarAlarma = null, config = leerConfig(), consulta = pool }) {
   cfgActual = config;
   if (!config.activo) {
@@ -71,7 +60,7 @@ function iniciar({ notificar, solicitarFoto, activarAlarma = null, config = leer
     return null;
   }
 
-  const ultimoEvento = new Map();   // "camara|detector" -> promesa del id del evento guardado
+  const ultimoEvento = new Map();
 
   const motor = new MotorEventos({
     cooldownPersonaMs: config.cooldownPersonaMs,
@@ -86,7 +75,7 @@ function iniciar({ notificar, solicitarFoto, activarAlarma = null, config = leer
         [config.viviendaId, e.camaraId, e.detector, e.valor, e.transicion, e.topic || null, e.regla || null, e.fuente || null,
          e.utc && !Number.isNaN(Date.parse(e.utc)) ? new Date(e.utc) : null]
       ).then((r) => r.rows[0].id).catch((err) => { console.error('No se pudo guardar el evento de la camara:', err.message); return null; });
-      // La alerta se asocia a la SUBIDA que la origino (la bajada puede llegar antes de que el movimiento avise)
+
       if (e.transicion === 'subida') ultimoEvento.set(`${e.camaraId}|${e.detector}`, p);
       console.log(`[onvif] ${e.detector} ${e.transicion} (${e.regla || e.topic || ''})`);
     },
@@ -96,22 +85,20 @@ function iniciar({ notificar, solicitarFoto, activarAlarma = null, config = leer
     },
 
     alDiagnostico: (d) => {
-      // Solo lo que ayuda a entender el comportamiento sin llenar el registro
+
       if (['cooldown', 'movimiento_cubierto_por_persona', 'movimiento_absorbido_por_persona', 'ignorado_formato'].includes(d.tipo)) {
         console.log(`[onvif] ${d.tipo}${d.detector ? ` (${d.detector})` : ''}`);
       }
     }
   });
 
-  // alerta: si el evento llego a avisar al residente (por omision, cuando no hay nota que explique por que no)
   async function marcarAlerta(a, nota, alerta = nota === null) {
     const id = await ultimoEvento.get(`${a.camaraId}|${a.detector}`);
     if (id) await consulta.query('UPDATE eventos_camara SET alerta = $2, nota = $3 WHERE id = $1', [id, alerta, nota]);
   }
 
   async function decidirAviso(a) {
-    // Una persona implica movimiento: si la sirena esta pedida para el movimiento, la persona tambien suena.
-    // (El motor descarta el aviso de movimiento cuando llega una persona, y sin esto el intruso no sonaria.)
+
     const suena = Boolean(activarAlarma) && (config.sirena.includes(a.detector) || (a.detector === 'persona' && config.sirena.includes('movimiento')));
     if (!suena && !config.alertar.includes(a.detector)) { await marcarAlerta(a, 'solo registrado por la politica'); return; }
     if (suena || config.soloArmado) {
@@ -132,7 +119,7 @@ function iniciar({ notificar, solicitarFoto, activarAlarma = null, config = leer
       return;
     }
     notificar(config.viviendaId, t.titulo, t.sugerencia ? `${t.cuerpo}. ${t.sugerencia}` : `${t.cuerpo}.`, 4, t.etiquetas);
-    // La foto usa el mecanismo de evidencias existente; no bloquea ni falla el aviso
+
     solicitarFoto(config.viviendaId, t.cuerpo, null, { usuario: 'evento' });
     await marcarAlerta(a, null);
   }
@@ -158,6 +145,7 @@ function iniciar({ notificar, solicitarFoto, activarAlarma = null, config = leer
   return servicio;
 }
 
+// Rutas para consultar eventos y estado de la deteccion
 function montarRutas(app) {
   app.get('/camara/eventos', async (req, res) => {
     const viviendaId = req.query.vivienda_id;
@@ -173,7 +161,6 @@ function montarRutas(app) {
     }
   });
 
-  // Estado en vivo de la deteccion: null significa "desconocido", no "sin personas"
   app.get('/camara/deteccion', async (req, res) => {
     const viviendaId = req.query.vivienda_id;
     if (!(await exigirMiembro(req, res, viviendaId))) return;

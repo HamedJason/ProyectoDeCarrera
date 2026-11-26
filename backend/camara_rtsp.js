@@ -1,40 +1,32 @@
-// Agente de la camara MC210 (RTSP bajo demanda). La MC210 no habla el protocolo de camaras de camara.js,
-// asi que este modulo pregunta al propio backend (por 127.0.0.1, con el token del dispositivo) y, ante una
-// tarea, pide el video con ffmpeg: foto = un cuadro (ffmpeg corre un segundo); vivo = cuadros JPEG continuos
-// hasta que el servidor diga que pare.
-// RTSP nunca queda abierto: sin tareas solo pregunta cada ~20 s y comprueba con una conexion TCP corta que
-// la camara responde, para no figurar "en linea" si esta apagada.
-// Reutiliza el protocolo (y no su logica) para conservar los topes de espacio, las cuotas de vista en vivo
-// y la autenticacion del dispositivo.
-
+// Agente de la camara: corre junto al backend, lee el RTSP de la camara con ffmpeg y sube fotos y cuadros
 const net = require('net');
 const { spawn } = require('child_process');
 
 const num = (v, def) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : def);
 
+//configuracion desde variables de entorno (CAMARA_*)
 function leerConfig(env = process.env) {
   return {
     activo: env.CAMARA_RTSP_ACTIVO === '1' || env.CAMARA_RTSP_ACTIVO === 'true',
     viviendaId: env.CAMARA_VIVIENDA_ID || env.ONVIF_VIVIENDA_ID || '',
     camaraId: env.CAMARA_ID || env.ONVIF_CAMARA_ID || 'mc210',
-    // El mismo token que usa el concentrador de esa vivienda (el global DEVICE_TOKEN si no tiene uno propio)
+
     token: env.CAMARA_TOKEN || env.DEVICE_TOKEN || '',
     baseUrl: env.CAMARA_BACKEND_URL || `http://127.0.0.1:${env.PORT || 3000}`,
     host: env.RTSP_HOST || env.ONVIF_HOST || '10.8.0.2',
     puerto: num(env.RTSP_PUERTO, 554),
     usuario: env.RTSP_USUARIO || env.ONVIF_USUARIO || '',
     clave: env.RTSP_CLAVE || env.ONVIF_CLAVE || '',
-    rutaFoto: env.RTSP_RUTA_FOTO || 'stream1',   // mejor calidad: se pide solo un cuadro
-    rutaVivo: env.RTSP_RUTA_VIVO || 'stream2',   // menor calidad: es un flujo continuo
-    // Cuadros por segundo de la vista en vivo. Mas fps = mas fluido, pero mas caudal hacia el telefono y mas CPU.
-    // 'node camara_medir.js' mide cuanto aguanta de verdad el flujo de la camara para elegir el valor.
+    rutaFoto: env.RTSP_RUTA_FOTO || 'stream1',
+    rutaVivo: env.RTSP_RUTA_VIVO || 'stream2',
+
     vivoFps: num(env.CAMARA_VIVO_FPS, 10),
     vivoAncho: num(env.CAMARA_VIVO_ANCHO, 640),
     fotoMaxBytes: num(env.FOTO_MAX_KB, 1024) * 1024,
     cuadroMaxBytes: num(env.CUADRO_MAX_KB, 150) * 1024,
     esperaS: num(env.CAMARA_ESPERA_S, 20),
     ffmpeg: env.FFMPEG_BIN || 'ffmpeg',
-    // Para diagnostico y pruebas: usa una imagen de prueba en lugar de abrir RTSP
+
     fuentePrueba: env.CAMARA_FUENTE_PRUEBA === '1',
     pausaRechazoMs: num(env.CAMARA_PAUSA_RECHAZO_S, 30) * 1000
   };
@@ -42,13 +34,13 @@ function leerConfig(env = process.env) {
 
 const esperar = (ms, senal) => new Promise((res) => {
   if (senal && senal.aborted) return res();
-  // El listener se retira al terminar: si no, cada espera deja uno pegado a la senal (fuga)
+
   const fin = () => { clearTimeout(t); if (senal) senal.removeEventListener('abort', fin); res(); };
   const t = setTimeout(fin, ms);
   if (senal) senal.addEventListener('abort', fin, { once: true });
 });
 
-/** Conexion TCP corta al puerto RTSP. No abre ningun flujo de video. */
+// conexion TCP corta al puerto RTSP; no abre ningun flujo de video
 function alcanzable(host, puerto, ms = 3000) {
   return new Promise((res) => {
     const s = net.connect({ host, port: puerto });
@@ -59,13 +51,13 @@ function alcanzable(host, puerto, ms = 3000) {
   });
 }
 
-/** Argumentos de entrada de ffmpeg para una ruta RTSP. Las pruebas lo sustituyen por una fuente local. */
+//Argumentos de entrada de ffmpeg; las pruebas lo cambian por una fuente local
 function entradaRtsp(cfg, ruta) {
   const u = encodeURIComponent(cfg.usuario), c = encodeURIComponent(cfg.clave);
   return ['-rtsp_transport', 'tcp', '-i', `rtsp://${u}:${c}@${cfg.host}:${cfg.puerto}/${ruta}`];
 }
 
-/** Oculta la clave en cualquier texto que salga de ffmpeg. */
+// Quita la clave de cualquier texto que salga de ffmpeg
 function ocultar(cfg, texto) {
   let t = String(texto);
   for (const s of [cfg.clave, encodeURIComponent(cfg.clave)]) if (s && s.length >= 3) t = t.split(s).join('***');
@@ -73,7 +65,7 @@ function ocultar(cfg, texto) {
 }
 
 class AgenteCamara {
-  /** @param {object} cfg ver leerConfig; cfg.entrada(ruta) y cfg.fetch pueden sustituirse en pruebas */
+
   constructor(cfg, log = () => {}) {
     this.cfg = cfg;
     this.log = log;
@@ -92,16 +84,17 @@ class AgenteCamara {
 
   async detener() {
     this.parar.abort();
-    if (this.procesoActual) { try { this.procesoActual.kill('SIGKILL'); } catch (e) { /* ya termino */ } }
+    if (this.procesoActual) { try { this.procesoActual.kill('SIGKILL'); } catch (e) {  } }
     if (this._lazo) await this._lazo;
   }
 
   _cabeceras(extra = {}) { return { 'X-Device-Token': this.cfg.token, ...extra }; }
   _consulta() { return `vivienda_id=${encodeURIComponent(this.cfg.viviendaId)}&camara_id=${encodeURIComponent(this.cfg.camaraId)}`; }
 
+  //si la camara no responde no se consulta al backend: asi deja de figurar en linea
   async _lazoPrincipal() {
     while (!this.parar.signal.aborted) {
-      // Si la camara no responde no se le pregunta nada al backend: asi deja de figurar en linea
+
       if (!(await alcanzable(this.cfg.host, this.cfg.puerto))) {
         await esperar(10000, this.parar.signal);
         continue;
@@ -139,7 +132,7 @@ class AgenteCamara {
     }
   }
 
-  /** Un cuadro JPEG de la camara. ffmpeg se lanza, saca un cuadro y termina. */
+  // un cuadro JPEG: ffmpeg se lanza, saca un cuadro y termina
   capturarJpeg(ruta) {
     const args = ['-nostdin', '-loglevel', 'error', ...this.entrada(ruta), '-frames:v', '1', '-q:v', '3', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1'];
     return new Promise((res, rej) => {
@@ -162,6 +155,7 @@ class AgenteCamara {
     });
   }
 
+  //Toma y sube fotos hasta completar la rafaga; se detiene si el backend no las acepta
   async hacerFotos(tarea) {
     let restantes = tarea.restantes || 1;
     while (restantes > 0 && !this.parar.signal.aborted) {
@@ -170,7 +164,7 @@ class AgenteCamara {
         method: 'POST', headers: this._cabeceras({ 'Content-Type': 'image/jpeg' }), body: jpg, signal: AbortSignal.timeout(20000)
       });
       if (r.status !== 201) {
-        // 409: la tarea ya termino. 507: el servidor casi no tiene espacio.
+
         this.log('aviso', `El backend no acepto la foto (codigo ${r.status}); se detiene la tarea.`);
         return;
       }
@@ -181,6 +175,7 @@ class AgenteCamara {
     }
   }
 
+  // Ffmpeg saca cuadros MJPEG y se suben mientras dure la sesion
   async hacerVivo(tarea) {
     const cfg = this.cfg;
     const args = ['-nostdin', '-loglevel', 'error', ...this.entrada(cfg.rutaVivo), '-an',
@@ -192,7 +187,7 @@ class AgenteCamara {
     p.stderr.on('data', (d) => { err += d; });
 
     let continuar = true, enVuelo = false, resto = Buffer.alloc(0);
-    // Estadisticas de la sesion, para saber a cuantos cuadros por segundo llega de verdad
+
     const st = { inicio: Date.now(), primero: 0, enviados: 0, bytes: 0, omitidosEnvio: 0, omitidosTamano: 0 };
     const limite = setTimeout(() => { continuar = false; p.kill('SIGKILL'); }, ((tarea.restante_s || 300) + 10) * 1000);
     const alAbortar = () => { continuar = false; p.kill('SIGKILL'); };
@@ -207,27 +202,27 @@ class AgenteCamara {
         const j = await r.json().catch(() => ({}));
         if (r.status === 200) { this.estadisticas.cuadros++; st.enviados++; st.bytes += jpg.length; }
         if (r.status === 200 && j.continuar === false) { continuar = false; p.kill('SIGKILL'); }
-      } catch (e) { /* un cuadro perdido no detiene la sesion */ } finally { enVuelo = false; }
+      } catch (e) {  } finally { enVuelo = false; }
     };
 
     await new Promise((res) => {
       p.stdout.on('data', (d) => {
         resto = Buffer.concat([resto, d]);
-        // Un JPEG empieza con FF D8 y termina con FF D9 (en los datos, FF va siempre seguido de 00)
+
         let fin;
         while ((fin = resto.indexOf(Buffer.from([0xff, 0xd9]))) !== -1) {
           const jpg = resto.subarray(0, fin + 2);
           resto = resto.subarray(fin + 2);
           const inicio = jpg.indexOf(Buffer.from([0xff, 0xd8]));
           if (inicio === -1 || !continuar) continue;
-          if (!st.primero) st.primero = Date.now();   // los fps se cuentan desde el primer cuadro, no desde que ffmpeg se conecta
+          if (!st.primero) st.primero = Date.now();
           const cuadro = jpg.subarray(inicio);
           if (cuadro.length > cfg.cuadroMaxBytes) { st.omitidosTamano++; continue; }
-          // Si el cuadro anterior sigue enviandose, este se salta en vez de acumular
+
           if (enVuelo) { st.omitidosEnvio++; continue; }
           enviar(cuadro);
         }
-        if (resto.length > cfg.cuadroMaxBytes * 4) resto = Buffer.alloc(0);   // proteccion ante datos sin forma
+        if (resto.length > cfg.cuadroMaxBytes * 4) resto = Buffer.alloc(0);
       });
       p.on('close', res);
       p.on('error', res);
@@ -253,7 +248,7 @@ class AgenteCamara {
   }
 }
 
-/** Arranca el agente si esta activado. Se llama cuando el backend ya escucha. */
+//arranca el agente si esta activado (cuando el backend ya escucha)
 function iniciar(config = leerConfig()) {
   if (!config.activo) { console.log('Agente de camara RTSP desactivado (CAMARA_RTSP_ACTIVO no es 1).'); return null; }
   const faltan = [['viviendaId', 'CAMARA_VIVIENDA_ID u ONVIF_VIVIENDA_ID'], ['token', 'CAMARA_TOKEN'],
