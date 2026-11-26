@@ -16,7 +16,7 @@ Solo se pueden obtener con el prototipo y el servidor reales. Cada una correspon
 Desde cualquier computadora con Node 18 o superior y la carpeta `pruebas` del repositorio:
 
 ```
-node pruebas/medir_tiempos.js --url http://sentinelhome.ddns.net:8080 --token TU_TOKEN --vivienda casa-001
+node pruebas/medir_tiempos.js --url https://sentinelhome.ddns.net --token TU_TOKEN --vivienda casa-001
 ```
 
 - Con el token global antiguo (el `DEVICE_TOKEN` del `.env`) hay que dar `--vivienda casa-001`. Con un token `hv_...` no.

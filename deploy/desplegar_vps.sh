@@ -16,6 +16,13 @@ docker network inspect ochil_edge >/dev/null 2>&1 || {
   exit 1
 }
 
+echo "==> Respaldo previo (si la actualizacion falla, se puede volver a este punto con ./restaurar.sh)"
+if docker ps --format '{{.Names}}' | grep -qx alarma_db; then
+  ./respaldo.sh || { echo "El respaldo previo fallo: no se actualiza. Revisa el espacio en disco y la base."; exit 1; }
+else
+  echo "(primer despliegue: aun no hay base que respaldar)"
+fi
+
 echo "==> Construyendo y levantando"
 "${COMPOSE[@]}" up -d --build
 

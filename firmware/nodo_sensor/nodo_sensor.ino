@@ -16,6 +16,7 @@
 #include <Preferences.h>
 #include <time.h>
 #include "raiz_tls.h"
+#include "cola_flash.h"   // cola persistente de eventos en flash (LittleFS)
 #include <ArduinoJson.h>
 #include <esp_now.h>
 #include <mbedtls/md.h>
@@ -29,7 +30,9 @@
 
 // Valores por omision: se pueden cambiar por comando y solo se usan si no hay nada guardado.
 
-const char* BACKEND_POR_DEFECTO  = "http://privadaochil.ddns.net:8080";
+// HTTPS por omision: el trafico dispositivo-servidor va cifrado y se valida el certificado del servidor (raiz_tls.h).
+// Para una prueba local sin TLS se cambia por comando: servidor http://IP:PUERTO
+const char* BACKEND_POR_DEFECTO  = "https://sentinelhome.ddns.net";
 const char* VIVIENDA_POR_DEFECTO = "casa-001";   // solo cuenta con el token global antiguo
 const char* NODO_ID = "hub-01";                  // nombre de este concentrador
 
@@ -40,9 +43,9 @@ const bool USAR_SENSORES_LOCALES = false;
 // diagnostico: cifra pero no comprueba quien responde.
 const bool HTTPS_VERIFICAR = true;
 
-// Cifrado y firma de ESP-NOW; debe coincidir con nodo_c3.ino. La llave NO esta
-// en el codigo: se carga por consola con el comando llave y vive en la flash.
-// Si no hay llave guardada, el sistema funciona sin cifrar y lo avisa.
+// Cifrado y firma de ESP-NOW; debe coincidir con nodo_c3.ino. La llave NO esta en el codigo y vive en la flash.
+// Con USAR_CIFRADO = true el cifrado NUNCA queda apagado: si no hay llave guardada, el concentrador genera una al
+// primer arranque (la muestra una vez; despues, "llave mostrar") y los nodos C3 sin llave no transmiten.
 const bool USAR_CIFRADO = true;
 
 // Sirena: buzzer activo o modulo relevador entre este pin y GND
@@ -172,6 +175,8 @@ bool paqueteAutentico(const PaqueteSensor* p) {
   return d == 0;
 }
 
+String llaveComoHex();
+
 void cargarLlave() {
   cifradoActivo = false;
   if (!USAR_CIFRADO) {
@@ -179,8 +184,15 @@ void cargarLlave() {
     return;
   }
   if (prefs.getBytesLength("llave") != 16) {
-    Serial.println("[Seguridad] AVISO: sin llave. Los paquetes van SIN cifrar ni firmar. Usa el comando llave.");
-    return;
+    // Falla cerrado: en vez de operar sin proteccion se genera una llave aleatoria de 128 bits con el generador de
+    // hardware del ESP32 y se guarda en flash.
+    uint8_t nueva[16];
+    esp_fill_random(nueva, 16);
+    prefs.putBytes("llave", nueva, 16);
+    Serial.println("[Seguridad] No habia llave: se genero una nueva. Copiala a cada nodo C3 con: llave <32 digitos>");
+    Serial.print("[Seguridad] Llave: ");
+    Serial.println(llaveComoHex());
+    Serial.println("[Seguridad] (Puedes volver a verla con: llave mostrar)");
   }
   prefs.getBytes("llave", llaveMaestra, 16);
   uint8_t h[32];
@@ -219,6 +231,13 @@ String llaveComoHex() {
 }
 String cfgSsid, cfgClave, cfgToken, cfgServidor, cfgVivienda;
 
+// Estado de armado: se declara aqui porque cargarConfig() lo restaura desde la flash
+bool sistemaArmado   = false;
+bool armadoConocido  = false;   // hay un valor confiable (restaurado de la flash o consultado al servidor)
+bool modoSilencioso  = false;
+bool armadoGuardado  = false;   // lo ultimo escrito en flash: solo se escribe cuando cambia
+bool silencioGuardado = false;
+
 // MACs de los C3 emparejados (se guardan en la flash)
 const int MAX_PAREADOS = 6;   // tambien es el maximo de pares cifrados de ESP-NOW
 uint8_t pareados[MAX_PAREADOS][6];
@@ -249,6 +268,14 @@ void cargarConfig() {
   cfgServidor = prefs.getString("servidor", BACKEND_POR_DEFECTO);
   cfgVivienda = prefs.getString("vivienda", VIVIENDA_POR_DEFECTO);
 
+  // Ultimo estado de armado conocido: tras un reinicio (corte de luz) se recupera de la flash y la casa sigue
+  // vigilada aunque no haya Internet para preguntarle al servidor. Si el servidor responde, su valor manda.
+  armadoConocido  = prefs.isKey("armado");
+  sistemaArmado   = prefs.getBool("armado", false);
+  modoSilencioso  = prefs.getBool("silencio", false);
+  armadoGuardado  = sistemaArmado;
+  silencioGuardado = modoSilencioso;
+
   size_t bytes = prefs.getBytesLength("nodos");
   if (bytes > MAX_PAREADOS * 6) bytes = MAX_PAREADOS * 6;
   if (bytes >= 6) {
@@ -270,7 +297,8 @@ const unsigned long TIMEOUT_HTTP_MS = 5000;
 const unsigned long INTERVALO_RECONEXION_MS = 10000;
 const unsigned long DURACION_EMPAREJAR_MS = 120000;
 const int  MAX_REINTENTOS   = 3;
-const int  CAPACIDAD_BUFFER = 20;
+const int  CAPACIDAD_BUFFER = 20;            // solo para el respaldo en RAM si la flash no esta disponible
+const int  MAX_ENVIOS_POR_PASADA = 5;        // eventos que se vacian de la cola en cada vuelta del ciclo
 
 const unsigned long DURACION_SIRENA_MS = 30000;   // tiempo maximo si nadie la apaga
 
@@ -292,9 +320,6 @@ unsigned long contadorRegistro = 0;
 unsigned long enviosExitosos = 0;
 unsigned long enviosFallidos = 0;
 
-bool sistemaArmado   = false;
-bool armadoConocido  = false;   // ya se consulto el backend al menos una vez
-bool modoSilencioso  = false;
 bool salidaManual    = false;   // activacion directa desde la app
 
 bool sirenaPorAlarma = false;
@@ -323,17 +348,12 @@ uint8_t macNueva[6];
 volatile bool hayDesconocido = false;
 uint8_t macDesconocida[6];
 
-struct EventoPendiente {
-  unsigned long numeroRegistro;
-  char          variable[20];
-  char          zona[20];
-  char          sensorId[24];
-  char          nodoId[16];
-  int           valor;
-};
-
-EventoPendiente bufferEventos[CAPACIDAD_BUFFER];
+// Cola de eventos sin enviar. La principal vive en flash (sobrevive a reinicios); si la flash no se pudo montar se
+// usa un respaldo en RAM de CAPACIDAD_BUFFER eventos y se avisa.
+ColaFlash colaFlash;
+RegistroCola bufferRam[CAPACIDAD_BUFFER];
 int eventosEnBuffer = 0;
+uint32_t idArranque = 0;   // aleatorio en cada arranque: junto con el contador identifica cada evento de forma unica
 
 // HTTP / HTTPS: el esquema de la URL del servidor decide si es http:// o https://
 
@@ -347,7 +367,21 @@ bool hayHora() { return time(nullptr) > 1700000000; }
 bool redLista() {
   return WiFi.status() == WL_CONNECTED && cfgToken.length() > 0 && (!usaHttps() || hayHora());
 }
-void sincronizarHora() { if (usaHttps()) configTime(0, 0, "pool.ntp.org", "time.google.com"); }
+// La hora por NTP se necesita siempre: valida el certificado HTTPS y ademas fecha cada evento (marcas de tiempo reales)
+void sincronizarHora() { configTime(0, 0, "pool.ntp.org", "time.google.com"); }
+
+// Hora real de un evento guardado: la capturada si ya habia hora; si no, se reconstruye con el tiempo transcurrido
+// desde el arranque en que se capturo (solo valido dentro del mismo arranque). Sin ninguna de las dos, el servidor
+// usa la hora de llegada.
+bool horaDeEvento(const RegistroCola& r, uint32_t& ts, const char*& origen) {
+  if (r.tsUnix != 0) { ts = r.tsUnix; origen = "dispositivo"; return true; }
+  if (r.arranque == idArranque && hayHora()) {
+    ts = (uint32_t)time(nullptr) - (millis() - r.ms) / 1000;
+    origen = "reconstruido";
+    return true;
+  }
+  return false;
+}
 
 WiFiClient& clienteBackend() {
   if (!usaHttps()) return clienteRed;
@@ -418,9 +452,9 @@ void iniciarWiFi() {
   }
 }
 
-bool enviarMedicion(unsigned long numeroRegistro, const char* variable,
-                    const char* zona, const char* sensorId, const char* nodoId,
-                    int valor, long &latenciaMs) {
+// Envia un evento al servidor. El uid_evento hace el reenvio seguro: si la confirmacion se pierde y el evento se
+// repite, el servidor lo reconoce y responde 200 (duplicada) en vez de registrarlo dos veces.
+bool enviarRegistro(const RegistroCola& reg, long &latenciaMs) {
   if (!redLista()) return false;
 
   HTTPClient http;
@@ -430,15 +464,22 @@ bool enviarMedicion(unsigned long numeroRegistro, const char* variable,
   http.addHeader("Content-Type", "application/json");
   http.addHeader("X-Device-Token", cfgToken);
 
+  char uid[24];
+  snprintf(uid, sizeof(uid), "%08lx-%lu", (unsigned long)reg.arranque, (unsigned long)reg.numero);
+
   JsonDocument doc;
   doc["vivienda_id"]     = cfgVivienda;
-  doc["zona"]            = zona;
-  doc["nodo_id"]         = nodoId;
-  doc["sensor_id"]       = sensorId;
-  doc["variable"]        = variable;
-  doc["valor"]           = valor;
+  doc["zona"]            = reg.zona;
+  doc["nodo_id"]         = reg.nodoId;
+  doc["sensor_id"]       = reg.sensorId;
+  doc["variable"]        = reg.variable;
+  doc["valor"]           = reg.valor;
   doc["unidad"]          = "estado";
-  doc["numero_registro"] = numeroRegistro;
+  doc["numero_registro"] = reg.numero;
+  doc["uid_evento"]      = uid;
+  doc["disparo"]         = (reg.banderas & COLA_BANDERA_DISPARO) != 0;
+  uint32_t ts; const char* origenTs;
+  if (horaDeEvento(reg, ts, origenTs)) { doc["ocurrido_unix"] = ts; doc["origen_tiempo"] = origenTs; }
 
   String cuerpo;
   serializeJson(doc, cuerpo);
@@ -449,11 +490,11 @@ bool enviarMedicion(unsigned long numeroRegistro, const char* variable,
   http.end();
 
   Serial.print("[POST] registro=");
-  Serial.print(numeroRegistro);
+  Serial.print(reg.numero);
   Serial.print(" ");
-  Serial.print(variable);
+  Serial.print(reg.variable);
   Serial.print("=");
-  Serial.print(valor);
+  Serial.print(reg.valor);
   Serial.print(" codigo=");
   Serial.print(codigo);
   Serial.print(" latencia=");
@@ -461,49 +502,67 @@ bool enviarMedicion(unsigned long numeroRegistro, const char* variable,
   Serial.println(" ms");
 
   if (codigo == 401 || codigo == 403) Serial.println("   Token rechazado. Revisa el comando token.");
-  return (codigo == 201);
+  return (codigo == 201 || codigo == 200);   // 200 = el servidor ya lo tenia (reenvio): tambien se da por entregado
 }
 
-// Buffer en RAM para los eventos que no se pudieron enviar
-void guardarEnBuffer(unsigned long numeroRegistro, const char* variable,
-                     const char* zona, const char* sensorId, const char* nodoId, int valor) {
+// Guarda el evento para enviarlo despues. En flash si se puede (sobrevive a un reinicio); si no, en RAM.
+void guardarEnBuffer(const RegistroCola& reg) {
+  if (colaFlash.disponible()) {
+    if (colaFlash.agregar(reg)) {
+      Serial.print("[Cola] Guardado en flash. Pendientes: ");
+      Serial.println(colaFlash.pendientes());
+      return;
+    }
+    Serial.println("[Cola] No se pudo escribir en flash. Se usa la RAM.");
+  }
   if (eventosEnBuffer >= CAPACIDAD_BUFFER) {
-    Serial.println("[Buffer] Lleno. Se descarta el evento mas antiguo.");
-    for (int i = 1; i < CAPACIDAD_BUFFER; i++) bufferEventos[i - 1] = bufferEventos[i];
+    Serial.println("[Buffer] RAM llena. Se descarta el evento mas antiguo.");
+    for (int i = 1; i < CAPACIDAD_BUFFER; i++) bufferRam[i - 1] = bufferRam[i];
     eventosEnBuffer = CAPACIDAD_BUFFER - 1;
   }
-  EventoPendiente &e = bufferEventos[eventosEnBuffer];
-  e.numeroRegistro = numeroRegistro;
-  e.valor = valor;
-  strncpy(e.variable, variable, sizeof(e.variable) - 1);  e.variable[sizeof(e.variable) - 1] = '\0';
-  strncpy(e.zona, zona, sizeof(e.zona) - 1);              e.zona[sizeof(e.zona) - 1] = '\0';
-  strncpy(e.sensorId, sensorId, sizeof(e.sensorId) - 1);  e.sensorId[sizeof(e.sensorId) - 1] = '\0';
-  strncpy(e.nodoId, nodoId, sizeof(e.nodoId) - 1);        e.nodoId[sizeof(e.nodoId) - 1] = '\0';
-  eventosEnBuffer++;
-  Serial.print("[Buffer] Eventos pendientes: ");
+  bufferRam[eventosEnBuffer++] = reg;
+  Serial.print("[Buffer] Eventos pendientes en RAM: ");
   Serial.println(eventosEnBuffer);
 }
 
-void intentarVaciarBuffer() {
-  if (eventosEnBuffer == 0 || !redLista()) return;
+uint32_t eventosPendientes() {
+  return colaFlash.pendientes() + (uint32_t)eventosEnBuffer;
+}
 
-  Serial.println("[Buffer] Sincronizando eventos pendientes.");
+// Vacia la cola en orden. Se detiene en el primer fallo para no perder el orden y no gastar tiempo sin red; el evento
+// solo se quita de la flash cuando el servidor confirmo.
+void intentarVaciarBuffer() {
+  if (eventosPendientes() == 0 || !redLista()) return;
+
   int enviados = 0;
-  for (int i = 0; i < eventosEnBuffer; i++) {
+  RegistroCola r;
+  while (enviados < MAX_ENVIOS_POR_PASADA && colaFlash.pendientes() > 0 && colaFlash.siguiente(r)) {
     long lat = 0;
-    EventoPendiente &e = bufferEventos[i];
-    if (!enviarMedicion(e.numeroRegistro, e.variable, e.zona, e.sensorId, e.nodoId, e.valor, lat)) break;
-    enviados++;
+    if (!enviarRegistro(r, lat)) return;
+    colaFlash.confirmar();
     enviosExitosos++;
+    enviados++;
+  }
+
+  // Respaldo en RAM (solo si la flash fallo alguna vez)
+  if (eventosEnBuffer > 0 && enviados < MAX_ENVIOS_POR_PASADA) {
+    int ok = 0;
+    for (int i = 0; i < eventosEnBuffer && enviados < MAX_ENVIOS_POR_PASADA; i++) {
+      long lat = 0;
+      if (!enviarRegistro(bufferRam[i], lat)) break;
+      ok++; enviados++; enviosExitosos++;
+    }
+    if (ok > 0) {
+      for (int i = ok; i < eventosEnBuffer; i++) bufferRam[i - ok] = bufferRam[i];
+      eventosEnBuffer -= ok;
+    }
   }
 
   if (enviados > 0) {
-    for (int i = enviados; i < eventosEnBuffer; i++) bufferEventos[i - enviados] = bufferEventos[i];
-    eventosEnBuffer -= enviados;
-    Serial.print("[Buffer] Sincronizados: ");
+    Serial.print("[Cola] Sincronizados: ");
     Serial.print(enviados);
     Serial.print(". Restantes: ");
-    Serial.println(eventosEnBuffer);
+    Serial.println(eventosPendientes());
   }
 }
 
@@ -556,15 +615,32 @@ void procesarEvento(const char* variable, const char* zona,
     Serial.println("   Sistema desarmado. Solo se registra el evento.");
   }
 
+  // El evento se arma una vez, con la hora a la que OCURRIO (no a la que llegue al servidor)
+  RegistroCola reg;
+  memset(&reg, 0, sizeof(reg));
+  reg.arranque = idArranque;
+  reg.numero   = contadorRegistro;
+  reg.ms       = millis();
+  reg.tsUnix   = hayHora() ? (uint32_t)time(nullptr) : 0;
+  reg.valor    = (int16_t)valor;
+  reg.banderas = (esAlarma && sistemaArmado) ? COLA_BANDERA_DISPARO : 0;
+  strncpy(reg.variable, variable, sizeof(reg.variable) - 1);
+  strncpy(reg.zona, zona, sizeof(reg.zona) - 1);
+  strncpy(reg.sensorId, sensorId, sizeof(reg.sensorId) - 1);
+  strncpy(reg.nodoId, nodoId, sizeof(reg.nodoId) - 1);
+
   bool enviado = false;
   long latencia = 0;
 
   if (!redLista()) {
-    Serial.println("   Sin conexion. El evento se conserva localmente.");
+    Serial.println("   Sin conexion. El evento se conserva en la cola.");
+  } else if (eventosPendientes() > 0) {
+    // Ya hay eventos esperando: este se forma detras de ellos y se vacian en orden
+    Serial.println("   Hay eventos pendientes: se encola para respetar el orden.");
   } else {
     for (int intento = 1; intento <= MAX_REINTENTOS && !enviado; intento++) {
       if (intento > 1) { Serial.print("   [Reintento "); Serial.print(intento); Serial.println("]"); delay(500); }
-      enviado = enviarMedicion(contadorRegistro, variable, zona, sensorId, nodoId, valor, latencia);
+      enviado = enviarRegistro(reg, latencia);
     }
   }
 
@@ -572,7 +648,7 @@ void procesarEvento(const char* variable, const char* zona,
     enviosExitosos++;
   } else {
     enviosFallidos++;
-    guardarEnBuffer(contadorRegistro, variable, zona, sensorId, nodoId, valor);
+    guardarEnBuffer(reg);
   }
 
   Serial.print("[Contadores] exitosos=");
@@ -637,6 +713,18 @@ void apagarAlarmaLocal(const char* motivo) {
   Serial.println(motivo);
 }
 
+// Se escribe en flash solo cuando cambia (la NVS reparte el desgaste, pero no tiene sentido escribir lo mismo)
+void guardarEstadoArmado() {
+  if (sistemaArmado != armadoGuardado || !prefs.isKey("armado")) {
+    prefs.putBool("armado", sistemaArmado);
+    armadoGuardado = sistemaArmado;
+  }
+  if (modoSilencioso != silencioGuardado || !prefs.isKey("silencio")) {
+    prefs.putBool("silencio", modoSilencioso);
+    silencioGuardado = modoSilencioso;
+  }
+}
+
 // Consulta el estado de armado en el backend (cada INTERVALO_ESTADO_MS)
 void consultarEstado() {
   if (!redLista()) return;
@@ -662,6 +750,7 @@ void consultarEstado() {
         Serial.print("[Estado] El sistema quedo ");
         Serial.println(sistemaArmado ? "ARMADO" : "DESARMADO");
       }
+      guardarEstadoArmado();
 
       if (sirenaPorAlarma) {
         if (!sistemaArmado) {
@@ -1068,6 +1157,11 @@ void mostrarConfig() {
   Serial.print("Vivienda:   "); Serial.println(cfgVivienda);
   Serial.print("Nodos C3:   "); Serial.println(numPareados);
   Serial.print("Cifrado:    "); Serial.println(cifradoActivo ? "activo (llave guardada)" : "INACTIVO (sin llave)");
+  Serial.print("Armado:     "); Serial.println(armadoConocido ? (sistemaArmado ? "ARMADO (ultimo estado conocido)" : "desarmado (ultimo estado conocido)") : "sin dato (se asume desarmado)");
+  Serial.print("Hora:       "); Serial.println(hayHora() ? "sincronizada (NTP)" : "sin hora (los eventos se fechan al recuperar la red)");
+  Serial.print("Cola:       "); Serial.print(eventosPendientes()); Serial.print(" pendientes");
+  Serial.println(colaFlash.disponible() ? " (en flash)" : " (SOLO RAM: no se pudo montar la flash)");
+  if (colaFlash.perdidos() > 0) { Serial.print("            descartados por cola llena: "); Serial.println(colaFlash.perdidos()); }
   Serial.println("-----------------------------------");
 }
 
@@ -1269,8 +1363,11 @@ void setup() {
     contactos[i].previa  = contactos[i].estable;
   }
 
+  idArranque = esp_random();
   cargarConfig();
   cargarLlave();
+  if (!colaFlash.iniciar(&prefs)) Serial.println("[Cola] AVISO: no se pudo montar la flash. Se usara un buffer en RAM de " + String(CAPACIDAD_BUFFER) + " eventos (se pierde al reiniciar).");
+  else if (colaFlash.pendientes() > 0) { Serial.print("[Cola] Hay "); Serial.print(colaFlash.pendientes()); Serial.println(" eventos guardados de antes del reinicio. Se enviaran al recuperar la red."); }
 
   Serial.println();
   Serial.println("==========================================");
@@ -1358,7 +1455,7 @@ void loop() {
   atenderLatidos();
 
   atenderWiFi();
-  if (redLista()) intentarVaciarBuffer();
+  if (redLista() && eventosPendientes() > 0) intentarVaciarBuffer();
   avisarConfigIncompleta();
 
   if (millis() - tUltimoEstado > INTERVALO_ESTADO_MS) {

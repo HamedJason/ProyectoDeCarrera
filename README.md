@@ -12,7 +12,7 @@ Jason A. Hamed Valdez - 1290897
 |---|---|
 | Firmware del nodo sensor | Desarrollado, pendiente de cargar en la placa |
 | Backend y endpoints | Desarrollado, pendiente de desplegar |
-| Estructura de base de datos | Definida en `schema.sql` |
+| Estructura de base de datos | Migraciones versionadas en `backend/migraciones/` (se aplican solas al arrancar) |
 | Frontend | Desarrollado, pendiente de ejecutar contra el backend |
 | Montaje físico | Provisional con push button. Los sensores MC-38 llegan a partir del 22 de septiembre |
 | Pruebas de la cadena completa | Pendientes, programadas para la semana del 22 al 28 de septiembre |
@@ -57,18 +57,22 @@ App móvil  ->  POST /comando  ->  Backend  ->  GET /comando (el ESP32 consulta)
 
 ```
 ProyectoDeCarrera/
-├── firmware/nodo_sensor/nodo_sensor.ino   Firmware del ESP32
+├── firmware/nodo_sensor/nodo_sensor.ino   Firmware del concentrador (con cola_flash.h)
+├── firmware/nodo_c3/nodo_c3.ino           Firmware de los nodos sensores
 ├── backend/
 │   ├── server.js                          API REST
 │   ├── db.js                              Conexión a PostgreSQL
-│   ├── schema.sql                         Estructura de la tabla
+│   ├── migraciones.js                     Ejecutor de migraciones versionadas
+│   ├── migraciones/NNN_nombre.sql         Un cambio de esquema por archivo, en orden
 │   ├── consultas.sql                      Consultas de recuperación
+│   ├── publico/index.html                 Frontend: solo el marcado
+│   ├── publico/css/estilos.css            Frontend: estilos
+│   ├── publico/js/app_*.js                Frontend: un archivo por área (sesión, sensores, cámara, avisos...)
 │   └── .env.example                       Plantilla de variables de entorno
 ├── deploy/
 │   ├── docker-compose.yml                 Base de datos, backend y servidor web
 │   ├── Caddyfile                          Dominio y HTTPS automático
 │   └── .env.example                       Plantilla de variables del despliegue
-├── frontend/App.js                        Base inicial del frontend
 ├── docs/                                  Talleres 1 a 7 en PDF y, del 4 al 7, también en Word
 │   └── diagramas/                         Diagramas de conexión, de flujo y de la base de datos, con sus scripts
 └── pruebas/                               Simulador y scripts de prueba

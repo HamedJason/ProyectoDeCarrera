@@ -8,6 +8,7 @@ const crypto = require('crypto');
 const { pool, inicializarEsquema } = require('./db');
 const auth = require('./auth');
 const { detalleError } = require('./errores');
+const { resolverMarcaDeTiempo } = require('./tiempo');
 const camara = require('./camara');
 const eventosCamara = require('./eventos_camara');
 const camaraRtsp = require('./camara_rtsp');
@@ -36,7 +37,9 @@ const MODO_PRUEBAS = String(process.env.MODO_PRUEBAS || '').toLowerCase() === 't
 app.set('trust proxy', 1);
 app.disable('x-powered-by');
 
-app.use((_req, res, next) => {
+app.use((req, res, next) => {
+  // Con HTTPS (detras del proxy, req.secure sale de X-Forwarded-Proto) se ordena al cliente no volver a usar HTTP
+  if (req.secure) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'same-origin');
@@ -87,6 +90,11 @@ function validarMedicion(cuerpo) {
     }
   }
 
+  if (cuerpo.uid_evento !== undefined && cuerpo.uid_evento !== null &&
+      !/^[0-9A-Za-z_.:-]{1,64}$/.test(String(cuerpo.uid_evento))) {
+    errores.push('El campo "uid_evento" debe tener de 1 a 64 caracteres (letras, numeros y . _ : -).');
+  }
+
   return errores;
 }
 
@@ -104,7 +112,13 @@ app.get('/salud', async (_req, res) => {
   }
 });
 
-// La marca de tiempo la asigna el backend porque el ESP32 no tiene reloj de tiempo real.
+// Hora del evento: el concentrador la informa (ocurrido_unix) cuando conoce la hora real, porque un evento guardado en
+// su cola offline puede llegar mucho despues de ocurrir. Si no la trae o no es creible, se usa la hora de llegada.
+// uid_evento hace el reenvio idempotente: la cola puede repetir un evento (por ejemplo si se cayo la conexion antes de
+// recibir la confirmacion) y el servidor no lo duplica.
+// Si un evento que hizo sonar la alarma llega mucho despues de ocurrir (la sirena sono sin conexion), se avisa.
+const RETRASO_DIFERIDA_S = Number(process.env.ALARMA_DIFERIDA_S) || 30;
+
 app.post('/mediciones', async (req, res) => {
   const disp = await autenticarDispositivo(req).catch(() => null);
   if (!disp) return rechazarDispositivo(res);
@@ -124,28 +138,45 @@ app.post('/mediciones', async (req, res) => {
     vivienda_id, zona = null, nodo_id, sensor_id,
     variable, valor, unidad = null, numero_registro = null
   } = req.body;
+  const uid = req.body.uid_evento === undefined || req.body.uid_evento === null ? null : String(req.body.uid_evento);
+  const disparo = req.body.disparo === true;
+  const marca = resolverMarcaDeTiempo(req.body);
 
   try {
     const consulta = `
       INSERT INTO mediciones
-        (vivienda_id, zona, nodo_id, sensor_id, variable, valor, unidad, numero_registro)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        (vivienda_id, zona, nodo_id, sensor_id, variable, valor, unidad, numero_registro,
+         ocurrido_en, origen_tiempo, uid_evento, disparo)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, COALESCE($9::timestamptz, NOW()), $10, $11, $12)
+      ON CONFLICT (vivienda_id, uid_evento) WHERE uid_evento IS NOT NULL DO NOTHING
       RETURNING id, vivienda_id, zona, nodo_id, sensor_id, variable, valor, unidad,
-                numero_registro, creado_en
+                numero_registro, creado_en, ocurrido_en, origen_tiempo, disparo
     `;
     const r = await pool.query(consulta, [
       vivienda_id, zona, nodo_id, sensor_id,
       variable, Number(valor), unidad,
-      numero_registro === null ? null : Number(numero_registro)
+      numero_registro === null ? null : Number(numero_registro),
+      marca.fecha, marca.origen, uid, disparo
     ]);
 
+    // Ya estaba registrado (reenvio de la cola): se confirma igual para que el concentrador lo saque de su cola
+    if (r.rowCount === 0) {
+      return res.status(200).json({ ok: true, duplicada: true, mensaje: 'La medicion ya estaba registrada.' });
+    }
+    const fila = r.rows[0];
+    const demoraS = (new Date(fila.creado_en).getTime() - new Date(fila.ocurrido_en).getTime()) / 1000;
+    const diferida = demoraS > RETRASO_DIFERIDA_S;
+
     await registrarSensorSiNuevo(vivienda_id, sensor_id, nodo_id, variable, zona);
-    await tocarNodo(vivienda_id, nodo_id, 0, null);
+    // Un evento atrasado no demuestra que el nodo este vivo ahora
+    if (!diferida) await tocarNodo(vivienda_id, nodo_id, 0, null);
+
+    if (diferida && disparo) await avisarAlarmaDiferida(vivienda_id, fila, nodo_id);
 
     return res.status(201).json({
       ok: true,
       mensaje: 'Medicion registrada correctamente.',
-      medicion: r.rows[0]
+      medicion: fila
     });
   } catch (e) {
     console.error('Error al insertar medicion:', e.message);
@@ -157,6 +188,22 @@ app.post('/mediciones', async (req, res) => {
   }
 });
 
+// La alarma sono en casa pero el concentrador no tenia Internet para avisar; al reconectarse llega el evento atrasado.
+async function avisarAlarmaDiferida(viviendaId, fila, nodoId) {
+  let texto = describirMotivo(fila.variable, fila.zona);
+  const sr = await pool.query('SELECT tipo, nombre FROM sensores WHERE vivienda_id = $1 AND sensor_id = $2',
+                              [viviendaId, fila.sensor_id]);
+  if (sr.rowCount) {
+    const { tipo, nombre } = sr.rows[0];
+    texto = tipo === 'movimiento' ? `Movimiento detectado: ${nombre}` : `${nombre}: abierta`;
+  }
+  const hora = new Date(fila.ocurrido_en).toLocaleString('es-MX', { timeZone: process.env.TZ_AVISOS || 'America/Tijuana' });
+  await registrarAccion(viviendaId, 'alarma_diferida', '', `${fila.sensor_id} @ ${new Date(fila.ocurrido_en).toISOString()}`, nodoId || 'dispositivo');
+  notificar(viviendaId, 'Alarma ocurrida sin conexion',
+            `${texto}. Ocurrio el ${hora}; la sirena sono en casa y el aviso llego al recuperarse la conexion.`, 4, ['warning']);
+  console.log(`Alarma diferida registrada: ${viviendaId} ${fila.sensor_id}`);
+}
+
 app.get('/mediciones', async (req, res) => {
   const limite = Math.min(Number(req.query.limite) || 50, 200);
   const viviendaId = req.query.vivienda_id;
@@ -165,7 +212,7 @@ app.get('/mediciones', async (req, res) => {
   try {
     let consulta = `
       SELECT id, vivienda_id, zona, nodo_id, sensor_id, variable, valor, unidad,
-             numero_registro, creado_en
+             numero_registro, ocurrido_en AS creado_en, creado_en AS recibido_en, origen_tiempo
       FROM mediciones
     `;
     const params = [];
@@ -176,7 +223,7 @@ app.get('/mediciones', async (req, res) => {
     }
 
     params.push(limite);
-    consulta += ` ORDER BY creado_en DESC LIMIT $${params.length}`;
+    consulta += ` ORDER BY ocurrido_en DESC LIMIT $${params.length}`;
 
     const r = await pool.query(consulta, params);
     return res.json({ ok: true, total: r.rowCount, mediciones: r.rows });
@@ -196,7 +243,7 @@ app.get('/mediciones/ultima', async (req, res) => {
   try {
     let consulta = `
       SELECT id, vivienda_id, zona, nodo_id, sensor_id, variable, valor, unidad,
-             numero_registro, creado_en
+             numero_registro, ocurrido_en AS creado_en, creado_en AS recibido_en, origen_tiempo
       FROM mediciones
     `;
     const params = [];
@@ -204,7 +251,7 @@ app.get('/mediciones/ultima', async (req, res) => {
       params.push(viviendaId);
       consulta += ` WHERE vivienda_id = $${params.length}`;
     }
-    consulta += ' ORDER BY creado_en DESC LIMIT 1';
+    consulta += ' ORDER BY ocurrido_en DESC LIMIT 1';
 
     const r = await pool.query(consulta, params);
     if (r.rowCount === 0) {
@@ -279,7 +326,7 @@ async function migrarSensoresAntiguos() {
     `SELECT DISTINCT ON (vivienda_id, sensor_id) vivienda_id, sensor_id, nodo_id, variable, zona
        FROM mediciones
       WHERE variable IN ('estado_puerta', 'movimiento')
-      ORDER BY vivienda_id, sensor_id, creado_en DESC`
+      ORDER BY vivienda_id, sensor_id, ocurrido_en DESC`
   );
   for (const f of r.rows) {
     // Los sensores que ya tenian historial se consideran confirmados
@@ -290,17 +337,17 @@ async function migrarSensoresAntiguos() {
 
 const CONSULTA_SENSORES = `
   SELECT s.id, s.vivienda_id, s.sensor_id, s.nodo_id, s.tipo, s.nombre, s.zona, s.creado_en, s.confirmado,
-         u.valor AS ultimo_valor, u.creado_en AS ultima_lectura, u.variable,
-         d.creado_en AS ultima_deteccion
+         u.valor AS ultimo_valor, u.ocurrido_en AS ultima_lectura, u.variable,
+         d.ocurrido_en AS ultima_deteccion
     FROM sensores s
     LEFT JOIN LATERAL (
-      SELECT valor, creado_en, variable FROM mediciones m
+      SELECT valor, ocurrido_en, variable FROM mediciones m
        WHERE m.vivienda_id = s.vivienda_id AND m.sensor_id = s.sensor_id
-       ORDER BY creado_en DESC LIMIT 1) u ON TRUE
+       ORDER BY ocurrido_en DESC LIMIT 1) u ON TRUE
     LEFT JOIN LATERAL (
-      SELECT creado_en FROM mediciones m
+      SELECT ocurrido_en FROM mediciones m
        WHERE m.vivienda_id = s.vivienda_id AND m.sensor_id = s.sensor_id AND m.valor = 1
-       ORDER BY creado_en DESC LIMIT 1) d ON TRUE
+       ORDER BY ocurrido_en DESC LIMIT 1) d ON TRUE
    WHERE s.vivienda_id = $1 ${'${extra}'}
    ORDER BY s.tipo = 'movimiento', s.zona NULLS LAST, s.nombre, s.id`;
 
@@ -372,7 +419,7 @@ app.patch('/sensores/:id', async (req, res) => {
     if (tipo !== undefined && tipo !== previo.tipo) {
       const ult = await pool.query(
         `SELECT variable FROM mediciones WHERE vivienda_id = $1 AND sensor_id = $2
-          ORDER BY creado_en DESC LIMIT 1`, [previo.vivienda_id, previo.sensor_id]);
+          ORDER BY ocurrido_en DESC LIMIT 1`, [previo.vivienda_id, previo.sensor_id]);
       const variable = ult.rows[0] && ult.rows[0].variable;
       const esContacto = variable === 'estado_puerta';
       const esPir = variable === 'movimiento';

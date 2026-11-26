@@ -4,8 +4,7 @@
 require('dotenv').config();
 
 const { Pool } = require('pg');
-const fs = require('fs');
-const path = require('path');
+const { migrar } = require('./migraciones');
 
 if (!process.env.DATABASE_URL) {
   console.warn('Advertencia: DATABASE_URL no esta definida. Revisa el archivo .env');
@@ -22,12 +21,9 @@ const pool = new Pool({
   ssl: usarSsl ? { rejectUnauthorized: false } : false
 });
 
-// Crea las tablas al arrancar para que el despliegue quede funcional sin pasos manuales.
+// Aplica las migraciones pendientes al arrancar (ver migraciones.js). Mantiene el nombre antiguo para server.js.
 async function inicializarEsquema() {
-  const rutaSql = path.join(__dirname, 'schema.sql');
-  const sql = fs.readFileSync(rutaSql, 'utf8');
-  await pool.query(sql);
-  console.log('Esquema de base de datos verificado.');
+  return migrar(pool);
 }
 
 module.exports = { pool, inicializarEsquema };

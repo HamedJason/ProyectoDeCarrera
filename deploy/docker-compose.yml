@@ -29,11 +29,11 @@ services:
     build: ../backend
     container_name: alarma_backend
     restart: unless-stopped
-    # Se publica en el puerto BACKEND_PORT del servidor (8080 por defecto).
-    # Si ese puerto estuviera ocupado, define BACKEND_PORT en el archivo .env,
-    # por ejemplo BACKEND_PORT=8090, y ajusta la URL en el firmware.
+    # El puerto se publica SOLO en la propia maquina (127.0.0.1): desde Internet el backend se alcanza unicamente por
+    # HTTPS a traves del proxy, nunca por HTTP plano. Para exponerlo (solo en pruebas locales) define BACKEND_BIND=0.0.0.0
+    # en el archivo .env. Si el puerto 8080 estuviera ocupado, define BACKEND_PORT.
     ports:
-      - "${BACKEND_PORT:-8080}:3000"
+      - "${BACKEND_BIND:-127.0.0.1}:${BACKEND_PORT:-8080}:3000"
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
       # La base viaja por la red interna de Docker, que no sale del servidor,
@@ -95,6 +95,14 @@ services:
       CUADRO_MAX_KB: ${CUADRO_MAX_KB:-150}
     volumes:
       - datos_fotos:/app/datos
+    # Si el backend deja de responder, Docker lo marca "unhealthy" y (con restart: unless-stopped) se puede detectar
+    # con: docker ps --filter health=unhealthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/salud').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     depends_on:
       db:
         condition: service_healthy

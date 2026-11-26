@@ -462,7 +462,7 @@ Limitaciones: el cifrado protege el contenido (nadie puede leer ni falsificar un
 
 ### HTTPS en el hub y la cámara (opcional)
 
-Por defecto el servidor es `http://privadaochil.ddns.net:8080`. Para cifrar también el tramo Wi-Fi → internet basta con cambiar la URL por comando, en el hub y en la cámara:
+Por defecto el firmware del hub usa HTTPS (`https://sentinelhome.ddns.net`). Si tu dominio es otro, o para una prueba local sin TLS (`http://IP:PUERTO`), cambia la URL por comando, en el hub y en la cámara. Cómo comprobar el cifrado: `pruebas/HTTPS.md`.
 
 1. Escribe `servidor https://TU_DOMINIO` (sin puerto alterno; el 443 lo atiende Caddy con certificado Let's Encrypt). El firmware usa HTTPS cuando la URL empieza con `https://`.
 2. El firmware valida el certificado contra la raíz **ISRG Root X1** (y X2) incluida en `raiz_tls.h`. Si Let's Encrypt cambiara su cadena y el hub imprime errores de certificado, sustituye la raíz en ese archivo.

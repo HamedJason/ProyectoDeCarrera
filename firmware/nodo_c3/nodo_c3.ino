@@ -58,8 +58,8 @@ const int MAX_CONTACTOS = 6;
 
 // Cada C3 lleva un solo sensor y comparte el GPIO 4. Deja en true solo el que tenga; el nodo magnetico
 // no necesita saber si la casa esta armada y por eso hace un latido mas espaciado.
-const bool USA_PIR = true;
-const bool USA_CONTACTOS = false;
+const bool USA_PIR = false;
+const bool USA_CONTACTOS = true;
 static_assert(!(USA_PIR && USA_CONTACTOS), "El PIR y el contacto comparten el GPIO 4: activa solo uno");
 const int NUM_ACTIVOS = USA_CONTACTOS ? NUM_CONTACTOS : 0;
 
@@ -74,12 +74,20 @@ const bool USAR_SUENO = true;
 const bool MODO_MEDICION = false;
 const float I_ACTIVO_MA = 70.0;    // radio encendida y transmitiendo
 const float I_DORMIDO_MA = 0.17;   // suspension ligera
-const bool PULLUP_EXTERNO = false;   // true si cada contacto lleva 1 Mohm a 3V3
+const bool PULLUP_EXTERNO = true;   // true si cada contacto lleva 1 Mohm a 3V3
 
 // Cifrado y firma de ESP-NOW; debe coincidir con el concentrador. La llave NO
 // esta en el codigo: se carga por consola con el comando llave y vive en la
-// flash. Si no hay llave guardada, el nodo funciona sin cifrar y lo avisa.
+// flash. Con USAR_CIFRADO = true el nodo NUNCA transmite sin cifrar: si no hay llave guardada
+// se queda sin transmitir (y lo avisa) hasta que se le cargue la que muestra el concentrador.
 const bool USAR_CIFRADO = true;
+
+// Ventana ciega del PIR: con la casa desarmada el nodo no sabia si seguia asi hasta su siguiente latido (hasta 20 s)
+// y un movimiento en ese lapso se ignoraba. Con PIR_VERIFICA_ARMADO el PIR despierta siempre; si el nodo cree que la
+// casa esta desarmada, pregunta al concentrador (~30 ms) antes de descartar el movimiento. Si no hay respuesta se
+// asume armado (falla seguro) y el movimiento se envia.
+const bool PIR_VERIFICA_ARMADO = true;
+const unsigned long PIR_VERIFICA_TIMEOUT_MS = 2000;
 
 const unsigned long DEBOUNCE_MS = 50;
 const unsigned long BLOQUEO_PIR_MS = 8000;
@@ -196,7 +204,7 @@ void cargarLlave() {
     return;
   }
   if (prefs.getBytesLength("llave") != 16) {
-    Serial.println("[Seguridad] AVISO: sin llave. Los paquetes van SIN cifrar ni firmar. Usa el comando llave.");
+    Serial.println("[Seguridad] SIN LLAVE: el nodo no transmite hasta tenerla. Copia la del concentrador con: llave <32 digitos>");
     return;
   }
   prefs.getBytes("llave", llaveMaestra, 16);
@@ -245,6 +253,8 @@ bool registroPirEnviado = false;
 int  rondasEmparejar = 0;
 
 bool armado = true;                 // hasta que el concentrador diga lo contrario, se vigila
+bool pirPendiente = false;          // hubo movimiento con la casa "desarmada": falta confirmar con el concentrador
+unsigned long tPirPendiente = 0;
 volatile bool armadoRecibido = false;
 volatile int8_t armadoValor = 1;
 bool radioActiva = false;
@@ -410,6 +420,7 @@ void llenarPaquete(PaqueteSensor &p, uint8_t tipo, const char* sensorId,
 // Un envio con confirmacion. El unicast de ESP-NOW solo tiene exito si el
 // concentrador contesta, por eso sirve tambien para saber si el canal es correcto.
 bool enviarUnaVez(const PaqueteSensor &p) {
+  if (USAR_CIFRADO && !cifradoActivo) return false;   // falla cerrado: nunca se transmite sin cifrar
   envioTerminado = false;
   envioOk = false;
   PaqueteSensor f = p;           // copia firmada: el original queda en la cola
@@ -454,6 +465,7 @@ bool buscarEmparejamiento() {
     esp_wifi_set_channel(c, WIFI_SECOND_CHAN_NONE);
     delay(5);
     llenarPaquete(req, TIPO_EMPAREJAR, "-", "-", "-", 0);
+    if (USAR_CIFRADO && !cifradoActivo) return false;   // sin llave no se pide emparejar
     firmarPaquete(&req);
     ultimaSecEnviada = req.secuencia;
     esp_now_send(MAC_BROADCAST, (const uint8_t*)&req, sizeof(req));
@@ -513,6 +525,41 @@ void esperarArmado() {
   unsigned long t0 = millis();
   while (!armadoRecibido && millis() - t0 < ESPERA_ARMADO_MS) delay(1);
   aplicarArmado();
+}
+
+// Movimiento detectado cuando el nodo creia la casa desarmada: se confirma con el concentrador antes de descartarlo.
+// El concentrador contesta cualquier paquete con el estado de armado (~30 ms), asi que un TIPO_HOLA basta.
+void encolar(const PaqueteSensor &p);
+
+void resolverPirPendiente() {
+  if (!pirPendiente) return;
+  bool decidido = false;
+  if (radioActiva && enlazado) {
+    PaqueteSensor h;
+    llenarPaquete(h, TIPO_HOLA, "-", "-", "-", 0);
+    for (int i = 0; i < REINTENTOS_ENVIO && !decidido; i++) {
+      armadoRecibido = false;
+      if (!enviarUnaVez(h)) continue;
+      unsigned long t0 = millis();
+      while (!armadoRecibido && millis() - t0 < ESPERA_ARMADO_MS) delay(1);
+      if (armadoRecibido) { aplicarArmado(); decidido = true; }
+    }
+  }
+  if (!decidido && millis() - tPirPendiente < PIR_VERIFICA_TIMEOUT_MS) return;   // se reintenta en la siguiente vuelta
+
+  pirPendiente = false;
+  if (!decidido) {
+    armado = true;   // sin respuesta no se puede descartar: se asume armado
+    Serial.println("[PIR] Sin respuesta del concentrador: se asume ARMADO.");
+  }
+  if (armado) {
+    Serial.println("[PIR] La casa esta ARMADA: se registra el movimiento.");
+    PaqueteSensor p;
+    llenarPaquete(p, TIPO_EVENTO, ID_PIR, "movimiento", ZONA, 1);
+    encolar(p);
+  } else {
+    Serial.println("[PIR] Confirmado: la casa esta DESARMADA. Movimiento ignorado.");
+  }
 }
 
 // Suspension ligera con la radio ya apagada. Despierta por:
@@ -766,8 +813,15 @@ void loop() {
     if (pirPulso) {
       pirPulso = false;
       Serial.println("[PIR] Pulso detectado");
-      if (!armado) {
+      if (!armado && !PIR_VERIFICA_ARMADO) {
         Serial.println("   Ignorado: la casa esta desarmada.");
+      } else if (!armado) {
+        if (!pirPendiente && (tUltimoPir == 0 || ahora - tUltimoPir > BLOQUEO_PIR_MS)) {
+          tUltimoPir = ahora;
+          pirPendiente = true;
+          tPirPendiente = ahora;
+          Serial.println("   El nodo cree la casa desarmada: se confirma con el concentrador.");
+        }
       } else if (tUltimoPir == 0 || ahora - tUltimoPir > BLOQUEO_PIR_MS) {
         tUltimoPir = ahora;
         PaqueteSensor p;
@@ -782,7 +836,7 @@ void loop() {
   // Con suspension, la radio solo se enciende cuando hay algo que transmitir
   bool tocaLatido = hubGuardado && enlazado && (tUltimoLatido == 0 || ahora - tUltimoLatido >= INTERVALO_LATIDO_MS);
   bool tocaBuscar = !enlazado && ahora - tUltimaBusqueda >= (hubGuardado ? intervaloBusqueda : INTERVALO_BUSQUEDA_MS);
-  if (USAR_SUENO && hubGuardado && !radioActiva && (colaTam > 0 || tocaLatido || tocaBuscar)) {
+  if (USAR_SUENO && hubGuardado && !radioActiva && (colaTam > 0 || tocaLatido || tocaBuscar || pirPendiente)) {
     if (!radioEncender()) delay(1000);
   }
   aplicarArmado();
@@ -822,6 +876,7 @@ void loop() {
 
   if (radioActiva) vaciarCola();
   esperarArmado();
+  resolverPirPendiente();
 
   if (!USAR_SUENO || !hubGuardado || ahora < VENTANA_CONSOLA_MS) {
     indicarLed(enlazado);
@@ -830,7 +885,7 @@ void loop() {
   }
 
   // No dormir mientras haya algo por resolver
-  bool pendiente = colaTam > 0 || Serial.available();
+  bool pendiente = colaTam > 0 || pirPendiente || Serial.available();
   for (int i = 0; i < NUM_ACTIVOS && i < MAX_CONTACTOS; i++) {
     if (digitalRead(CONTACTOS[i].pin) != contactoEstable[i]) pendiente = true;   // rebote en curso
   }
@@ -854,7 +909,7 @@ void loop() {
   // El PIR solo despierta al nodo si la casa esta armada y el sensor esta en
   // reposo (en alto no se puede esperar un nivel alto; se revisa cada 300 ms).
   bool vigilarPir = false;
-  if (USA_PIR && pirListo && armado) {
+  if (USA_PIR && pirListo && (armado || PIR_VERIFICA_ARMADO)) {
     bool libre = digitalRead(PIN_PIR) == LOW && (tUltimoPir == 0 || ahora - tUltimoPir > BLOQUEO_PIR_MS);
     if (libre) vigilarPir = true;
     else if (limite > 300) limite = 300;

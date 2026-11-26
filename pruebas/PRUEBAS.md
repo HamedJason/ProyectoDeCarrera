@@ -19,7 +19,7 @@ Antes de tocar placas, el servidor se puede probar solo con `simular.js`.
 
 ## 1. Hub (nodo_sensor.ino)
 
-- Configura `WIFI_*`, `BACKEND_BASE` (http, sin cifrado: `http://sentinelhome.ddns.net:8080`) y `DEVICE_TOKEN` (`hv_...`).
+- Configura `WIFI_*`, `BACKEND_BASE` (por omisión ya es HTTPS: `https://sentinelhome.ddns.net`; solo en una prueba local sin TLS se usa `http://IP:PUERTO`) y `DEVICE_TOKEN` (`hv_...`).
 - Serial a 115200. Esperado: `[WiFi] Conectado`, `[ESP-NOW] Escuchando`, y cada ~30 s `[Latido] nodos=... codigo=200`.
 - `codigo=401` o `403` = token incorrecto. `codigo=-1` = sin ruta al servidor (URL o puerto).
 - En la app, el banner "El concentrador no se comunica" debe desaparecer.
