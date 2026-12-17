@@ -9,6 +9,7 @@
 #include <time.h>
 #include "raiz_tls.h"
 #include "cola_flash.h"
+#include "emparejado.h"
 #include <ArduinoJson.h>
 #include <esp_now.h>
 #include <mbedtls/md.h>
@@ -37,6 +38,14 @@ const bool USAR_CIFRADO = true;
 // Salida de la sirena (buzzer o relevador) y LED de estado
 const int PIN_SALIDA = 4;
 const int PIN_LED_ESTADO = 2;
+
+// Boton BOOT del DevKit: mantenido 3 s abre la ventana de emparejar
+const int PIN_BOTON_EMPAREJAR = 0;
+const unsigned long BOTON_LARGO_MS = 3000;
+
+// true: con la ventana abierta, el concentrador le entrega la llave a cada C3 nuevo
+// false: la llave se copia a mano en cada C3 con el comando llave
+const bool ENTREGAR_LLAVE_AUTOMATICA = true;
 
 //contacto MC-38 local: pin a GND con pull-up interno
 struct Contacto {
@@ -89,6 +98,9 @@ struct __attribute__((packed)) PaqueteSensor {
   int8_t   valor;
   uint8_t  tag[8];
 };
+#if EMPAREJADO_ECDH
+static_assert(sizeof(PaqueteLlave) != sizeof(PaqueteSensor), "se distinguen por el tamano");
+#endif
 
 struct OrigenRemoto { uint8_t mac[6]; uint32_t ultimaSecuencia; bool usado; };
 struct EstadoRemoto { char sensorId[24]; int valor; bool usado; };
@@ -174,7 +186,7 @@ void cargarLlave() {
     uint8_t nueva[16];
     esp_fill_random(nueva, 16);
     prefs.putBytes("llave", nueva, 16);
-    Serial.println("[Seguridad] No habia llave: se genero una nueva. Copiala a cada nodo C3 con: llave <32 digitos>");
+    Serial.println("[Seguridad] No habia llave: se genero una nueva. Los C3 la reciben solos al emparejar (o copiala con: llave <32 digitos>).");
     Serial.print("[Seguridad] Llave: ");
     Serial.println(llaveComoHex());
     Serial.println("[Seguridad] (Puedes volver a verla con: llave mostrar)");
@@ -280,6 +292,8 @@ const unsigned long INTERVALO_ESTADO_MS = 2000;
 const unsigned long TIMEOUT_HTTP_MS = 5000;
 const unsigned long INTERVALO_RECONEXION_MS = 10000;
 const unsigned long DURACION_EMPAREJAR_MS = 120000;
+// sin nodos guardados, la ventana se abre sola al encender
+const unsigned long DURACION_EMPAREJAR_INICIAL_MS = 600000;
 const int  MAX_REINTENTOS   = 3;
 const int  CAPACIDAD_BUFFER = 20;
 const int  MAX_ENVIOS_POR_PASADA = 5;
@@ -329,6 +343,16 @@ char nombreNuevo[16] = "";
 uint8_t macNueva[6];
 volatile bool hayDesconocido = false;
 uint8_t macDesconocida[6];
+
+BotonLargo botonEmparejar;
+#if EMPAREJADO_ECDH
+// peticiones de llave: el callback solo las guarda y el ciclo principal las atiende
+ParEfimero parHub;
+CacheEntrega cacheEntrega;
+PaqueteLlave peticionLlave;
+uint8_t macPeticionLlave[6];
+volatile bool peticionLlavePendiente = false;
+#endif
 
 // cola de eventos sin enviar: en flash; si falla, respaldo en RAM
 ColaFlash colaFlash;
@@ -762,7 +786,10 @@ void actualizarSalida() {
     nivel = SALIDA_INTERMITENTE ? ((millis() / INTERVALO_PARPADEO_MS) % 2 == 0) : true;
   }
   digitalWrite(PIN_SALIDA, nivel ? HIGH : LOW);
-  digitalWrite(PIN_LED_ESTADO, nivel ? HIGH : LOW);
+  // el LED sigue a la sirena; si no suena y la ventana de emparejar esta abierta, parpadea rapido
+  bool led = nivel;
+  if (!activa && emparejando) led = (millis() / 150) % 2 == 0;
+  digitalWrite(PIN_LED_ESTADO, led ? HIGH : LOW);
 }
 
 // recepcion ESP-NOW: el callback solo copia el paquete y el ciclo principal lo procesa
@@ -825,6 +852,17 @@ void responderArmado(const uint8_t* mac, uint32_t secuencia) {
 
 //callback: valida firma, filtra nodos no emparejados y encola el paquete
 void guardarPaqueteRx(const uint8_t* mac, const uint8_t* datos, int largo, int rssi) {
+#if EMPAREJADO_ECDH
+  // peticion de llave de un C3 nuevo: solo se guarda; se atiende en el ciclo principal
+  if (largo == (int)sizeof(PaqueteLlave)) {
+    if (emparejando && ENTREGAR_LLAVE_AUTOMATICA && !peticionLlavePendiente) {
+      memcpy(&peticionLlave, datos, sizeof(PaqueteLlave));
+      memcpy(macPeticionLlave, mac, 6);
+      peticionLlavePendiente = true;
+    }
+    return;
+  }
+#endif
   if (largo != (int)sizeof(PaqueteSensor)) return;
   const PaqueteSensor* p = (const PaqueteSensor*)datos;
   if (p->magia[0] != 'S' || p->magia[1] != 'R' || p->version != 1) return;
@@ -1071,11 +1109,50 @@ void atenderRemotos() {
   }
 }
 
-// Abre 2 minutos para enlazar C3
-void abrirEmparejamiento() {
+// Abre la ventana para enlazar C3: 2 min por comando o boton, 10 min si no hay nodos al encender
+void abrirEmparejamiento(unsigned long duracionMs) {
+#if EMPAREJADO_ECDH
+  // cada ventana usa claves temporales nuevas
+  parHub.listo = false;
+  cacheEntrega.invalidar();
+  peticionLlavePendiente = false;
+#endif
   emparejando = true;
-  tFinEmparejar = millis() + DURACION_EMPAREJAR_MS;
-  Serial.println("[Emparejar] Abierto por 2 minutos. Enciende el C3 (o espera a que busque).");
+  tFinEmparejar = millis() + duracionMs;
+  Serial.print("[Emparejar] Abierto por ");
+  Serial.print(duracionMs / 60000);
+  Serial.println(" min. Enciende el C3: se enlaza solo (el LED parpadea mientras esta abierto).");
+}
+
+#if EMPAREJADO_ECDH
+// Atiende la peticion de llave que dejo el callback: calcula y responde por broadcast
+void atenderEntregaLlave() {
+  if (!peticionLlavePendiente) return;
+  PaqueteLlave req, resp;
+  uint8_t mac[6];
+  memcpy(&req, &peticionLlave, sizeof(req));
+  memcpy(mac, macPeticionLlave, 6);
+  peticionLlavePendiente = false;
+
+  EmpResultado r = empResponder(emparejando && ENTREGAR_LLAVE_AUTOMATICA, cifradoActivo,
+                                parHub, cacheEntrega, mac, req, llaveMaestra, resp);
+  if (r == EMP_IGNORAR) return;
+  esp_now_send(MAC_BROADCAST, (const uint8_t*)&resp, sizeof(resp));
+  if (r == EMP_NUEVA) {
+    Serial.print("[Emparejar] Llave entregada al C3 ");
+    Serial.println(macATexto(mac));
+  }
+}
+#else
+void atenderEntregaLlave() {}
+#endif
+
+// BOOT mantenido 3 s: abre la ventana de emparejar sin usar la computadora
+void atenderBotonEmparejar() {
+  if (botonEmparejar.actualizar(digitalRead(PIN_BOTON_EMPAREJAR) == LOW, millis(), BOTON_LARGO_MS)) {
+    Serial.println("[Emparejar] Boton BOOT mantenido 3 s.");
+    abrirEmparejamiento(DURACION_EMPAREJAR_MS);
+  }
 }
 
 //guarda y avisa lo ocurrido en la recepcion (corre en el ciclo principal)
@@ -1135,6 +1212,7 @@ void mostrarConfig() {
   Serial.print("Token:      "); Serial.println(enmascarar(cfgToken, 6));
   Serial.print("Vivienda:   "); Serial.println(cfgVivienda);
   Serial.print("Nodos C3:   "); Serial.println(numPareados);
+  Serial.print("Emparejar:  "); Serial.println(emparejando ? "ventana ABIERTA" : "cerrada (manten BOOT 3 s o escribe emparejar)");
   Serial.print("Cifrado:    "); Serial.println(cifradoActivo ? "activo (llave guardada)" : "INACTIVO (sin llave)");
   Serial.print("Armado:     "); Serial.println(armadoConocido ? (sistemaArmado ? "ARMADO (ultimo estado conocido)" : "desarmado (ultimo estado conocido)") : "sin dato (se asume desarmado)");
   Serial.print("Hora:       "); Serial.println(hayHora() ? "sincronizada (NTP)" : "sin hora (los eventos se fechan al recuperar la red)");
@@ -1152,7 +1230,7 @@ void mostrarAyuda() {
   Serial.println("  token hv_...     token de la vivienda");
   Serial.println("  servidor URL     ej. http://dominio:8080 o https://dominio");
   Serial.println("  vivienda ID      solo con el token global antiguo");
-  Serial.println("  emparejar        abre 2 min para enlazar C3 (emparejar cancelar)");
+  Serial.println("  emparejar        abre 2 min para enlazar C3 (emparejar cancelar); igual que BOOT 3 s");
   Serial.println("  nodos            lista los C3 emparejados");
   Serial.println("  olvidarnodos     borra todos los emparejamientos");
   Serial.println("  llave nueva      genera la llave de cifrado (tambien: mostrar, borrar, o 32 digitos hex)");
@@ -1206,7 +1284,7 @@ void ejecutarComando(String linea) {
     Serial.println("Vivienda guardada.");
   } else if (cmd == "emparejar") {
     if (arg == "cancelar") { emparejando = false; Serial.println("[Emparejar] Cerrado."); }
-    else abrirEmparejamiento();
+    else abrirEmparejamiento(DURACION_EMPAREJAR_MS);
   } else if (cmd == "nodos") {
     if (numPareados == 0) Serial.println("Sin nodos emparejados.");
     for (int i = 0; i < numPareados; i++) Serial.println(macATexto(pareados[i]));
@@ -1225,9 +1303,9 @@ void ejecutarComando(String linea) {
       char t[33];
       for (int i = 0; i < 16; i++) snprintf(t + 2 * i, 3, "%02x", k[i]);
       prefs.putBytes("llave", k, 16);
-      Serial.println("Llave nueva guardada. Escribela en cada nodo C3 con: llave <32 digitos>");
+      Serial.println("Llave nueva guardada.");
       Serial.print("Llave: "); Serial.println(t);
-      Serial.println("Reiniciando. Despues haz emparejar de nuevo en los nodos.");
+      Serial.println("Reiniciando. Los C3 con la llave vieja: escribe fabrica en cada uno. Aqui: olvidarnodos y manten BOOT 3 s.");
       delay(300);
       ESP.restart();
     } else if (a == "mostrar") {
@@ -1337,6 +1415,7 @@ void setup() {
   digitalWrite(PIN_SALIDA, LOW);
   pinMode(PIN_LED_ESTADO, OUTPUT);
   digitalWrite(PIN_LED_ESTADO, LOW);
+  pinMode(PIN_BOTON_EMPAREJAR, INPUT_PULLUP);
 
   for (int i = 0; i < NUM_CONTACTOS; i++) {
     contactos[i].estable = digitalRead(contactos[i].pin);
@@ -1364,7 +1443,8 @@ void setup() {
 
   iniciarWiFi();
   mostrarConfig();
-  if (numPareados == 0) Serial.println("[Emparejar] Sin nodos C3. Escribe emparejar y enciende el C3.");
+  if (numPareados == 0) abrirEmparejamiento(DURACION_EMPAREJAR_INICIAL_MS);
+  else Serial.println("[Emparejar] Para agregar otro C3 manten BOOT 3 s o escribe emparejar.");
   Serial.println("Escribe ayuda para ver los comandos.");
 }
 
@@ -1431,6 +1511,8 @@ void loop() {
 
   atenderRemotos();
   atenderEmparejamiento();
+  atenderEntregaLlave();
+  atenderBotonEmparejar();
   atenderLatidos();
 
   atenderWiFi();

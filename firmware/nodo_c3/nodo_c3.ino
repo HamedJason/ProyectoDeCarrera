@@ -17,6 +17,8 @@
 #include <esp_system.h>
 #endif
 
+#include "emparejado.h"
+
 // Lugar del nodo (opcional)
 const char* ZONA = "";
 
@@ -66,6 +68,14 @@ const unsigned long ESPERA_RESPUESTA_MS = 100;
 const int  REINTENTOS_ENVIO = 3;
 const int  FALLOS_PARA_REBUSCAR = 3;
 const unsigned long INTERVALO_BUSQUEDA_MS = 2000;
+// sin concentrador: busca despierto unos minutos y luego duerme entre intentos (cada vez mas espaciados)
+const unsigned long BUSQUEDA_ACTIVA_SIN_PAREJA_MS = 180000UL;
+const unsigned long BUSQUEDA_MAX_SIN_PAREJA_MS = 20000UL;
+// al pedir la llave: espera por canal (el concentrador calcula antes de contestar)
+const unsigned long ESPERA_LLAVE_MS = 350;
+// true: sin llave, el C3 se la pide al concentrador cuando este tiene abierta su ventana de emparejar
+// false: la llave se copia a mano con el comando llave
+const bool RECIBIR_LLAVE_AUTOMATICA = true;
 
 // Tipos de paquete (iguales en el concentrador)
 const uint8_t TIPO_EVENTO    = 1;
@@ -88,6 +98,9 @@ struct __attribute__((packed)) PaqueteSensor {
   int8_t   valor;
   uint8_t  tag[8];
 };
+#if EMPAREJADO_ECDH
+static_assert(sizeof(PaqueteLlave) != sizeof(PaqueteSensor), "se distinguen por el tamano");
+#endif
 
 const uint8_t MAC_BROADCAST[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 
@@ -165,7 +178,11 @@ void cargarLlave() {
     return;
   }
   if (prefs.getBytesLength("llave") != 16) {
-    Serial.println("[Seguridad] SIN LLAVE: el nodo no transmite hasta tenerla. Copia la del concentrador con: llave <32 digitos>");
+    if (RECIBIR_LLAVE_AUTOMATICA && EMPAREJADO_ECDH) {
+      Serial.println("[Seguridad] Sin llave: se pedira al concentrador al emparejar (o copiala con: llave <32 digitos>).");
+    } else {
+      Serial.println("[Seguridad] SIN LLAVE: el nodo no transmite hasta tenerla. Copia la del concentrador con: llave <32 digitos>");
+    }
     return;
   }
   prefs.getBytes("llave", llaveMaestra, 16);
@@ -236,6 +253,14 @@ volatile bool envioOk = false;
 volatile bool respuestaRecibida = false;
 uint8_t macRespuesta[6];
 
+#if EMPAREJADO_ECDH
+// entrega de llave: el callback la guarda y buscarLlave la abre
+ParEfimero parNodo;
+PaqueteLlave entregaRx;
+volatile bool esperandoLlave = false;
+volatile bool entregaRecibida = false;
+#endif
+
 const int CAP_COLA = 16;
 PaqueteSensor cola[CAP_COLA];
 int colaTam = 0;
@@ -277,6 +302,18 @@ void alEnviar(const uint8_t*, esp_now_send_status_t estado) {
 
 // solo acepta paquetes firmados: armado o respuesta de emparejamiento
 void procesarRecepcion(const uint8_t* mac, const uint8_t* datos, int largo) {
+#if EMPAREJADO_ECDH
+  // entrega de llave: solo se guarda si el C3 la esta esperando; buscarLlave la valida
+  if (largo == (int)sizeof(PaqueteLlave)) {
+    const PaqueteLlave* e = (const PaqueteLlave*)datos;
+    if (esperandoLlave && !entregaRecibida && e->magia[0] == 'S' && e->magia[1] == 'L' &&
+        e->tipo == TIPO_ENTREGA_LLAVE) {
+      memcpy(&entregaRx, datos, sizeof(entregaRx));
+      entregaRecibida = true;
+    }
+    return;
+  }
+#endif
   if (largo != (int)sizeof(PaqueteSensor)) return;
   const PaqueteSensor* p = (const PaqueteSensor*)datos;
   if (p->magia[0] != 'S' || p->magia[1] != 'R' || p->version != 1) return;
@@ -407,10 +444,61 @@ bool buscarCanal() {
   return false;
 }
 
+// sin llave: la pide por broadcast en cada canal; el concentrador solo la entrega con su ventana abierta
+bool buscarLlave() {
+#if EMPAREJADO_ECDH
+  static int rondas = 0;
+  if (rondas++ % 5 == 0) {
+    Serial.println("[Llave] Sin llave: se pide al concentrador. Enciendelo o manten BOOT 3 s en el.");
+  }
+  if (!parNodo.listo) {
+    Serial.println("[Llave] Generando claves temporales...");
+    if (!empGenerarPar(parNodo)) {
+      Serial.println("[Llave] No se pudieron generar las claves.");
+      return false;
+    }
+  }
+  uint8_t mac[6];
+  esp_read_mac(mac, ESP_MAC_WIFI_STA);
+  PaqueteLlave req;
+  empArmarPeticion(parNodo, mac, req);
+  for (int c = 1; c <= 13; c++) {
+    esp_wifi_set_channel(c, WIFI_SECOND_CHAN_NONE);
+    delay(5);
+    entregaRecibida = false;
+    esperandoLlave = true;
+    esp_now_send(MAC_BROADCAST, (const uint8_t*)&req, sizeof(req));
+    unsigned long t0 = millis();
+    while (!entregaRecibida && millis() - t0 < ESPERA_LLAVE_MS) delay(1);
+    if (!entregaRecibida) continue;
+    esperandoLlave = false;
+    PaqueteLlave copia = entregaRx;
+    entregaRecibida = false;
+    uint8_t llave[16];
+    if (empAbrir(parNodo, mac, copia, llave)) {
+      prefs.putBytes("llave", llave, 16);
+      empBorrar(llave, sizeof(llave));
+      Serial.print("[Llave] Recibida del concentrador (canal ");
+      Serial.print(c);
+      Serial.println("). Reiniciando para emparejar.");
+      delay(300);
+      ESP.restart();
+      return true;
+    }
+    Serial.println("[Llave] Respuesta no valida: se ignora.");
+  }
+  esperandoLlave = false;
+  return false;
+#else
+  Serial.println("[Llave] Este firmware no trae ECDH: copia la llave con: llave <32 digitos>");
+  return false;
+#endif
+}
+
 // sin concentrador guardado: pide enlazarse por broadcast en cada canal
 bool buscarEmparejamiento() {
   if (rondasEmparejar++ % 10 == 0) {
-    Serial.println("[Emparejar] Buscando un concentrador. Escribe emparejar en el suyo.");
+    Serial.println("[Emparejar] Buscando un concentrador. Manten BOOT 3 s en el suyo (o escribe emparejar).");
   }
   PaqueteSensor req;
   respuestaRecibida = false;
@@ -630,10 +718,16 @@ void ejecutarComando(String linea) {
     } else {
       Serial.println("Uso: llave 32_digitos_hex (la que muestra el concentrador) | llave borrar");
     }
+  } else if (linea == "fabrica") {
+    prefs.remove("hub");
+    prefs.remove("llave");
+    Serial.println("Concentrador y llave borrados. Reiniciando: se enlazara de nuevo solo.");
+    delay(300);
+    ESP.restart();
   } else if (linea == "reiniciar") {
     ESP.restart();
   } else if (linea == "ayuda" || linea == "help" || linea == "?") {
-    Serial.println("Comandos: ver, olvidar (volver a emparejar), llave, reiniciar");
+    Serial.println("Comandos: ver, olvidar (volver a emparejar), llave, fabrica (borra concentrador y llave), reiniciar");
   } else {
     Serial.println("Comando no reconocido. Escribe ayuda.");
   }
@@ -716,11 +810,16 @@ void setup() {
   esp_read_mac(mac, ESP_MAC_WIFI_STA);
   Serial.println(macATexto(mac));
   Serial.println(hubGuardado ? "[Emparejar] Concentrador guardado: " + macATexto(hubMac)
-                             : String("[Emparejar] Sin concentrador. Se buscara uno al emparejar."));
+                             : String("[Emparejar] Sin concentrador: se busca solo. Enciende el concentrador (o manten BOOT 3 s en el)."));
 
   Serial.print("[PIR] Estabilizando el sensor durante ");
   Serial.print(PIR_ESTABILIZACION_MS / 1000);
   Serial.println(" s. Sus lecturas se ignoran hasta entonces.");
+}
+
+// Con concentrador guardado duerme siempre; sin el, busca despierto unos minutos y luego tambien duerme
+bool puedeDormir(unsigned long ahora) {
+  return USAR_SUENO && (hubGuardado || ahora >= BUSQUEDA_ACTIVA_SIN_PAREJA_MS);
 }
 
 //ciclo: leer sensor, mantener el enlace, enviar la cola y dormir
@@ -793,8 +892,8 @@ void loop() {
 
   // Con sueno, la radio solo se enciende si hay algo que hacer
   bool tocaLatido = hubGuardado && enlazado && (tUltimoLatido == 0 || ahora - tUltimoLatido >= INTERVALO_LATIDO_MS);
-  bool tocaBuscar = !enlazado && ahora - tUltimaBusqueda >= (hubGuardado ? intervaloBusqueda : INTERVALO_BUSQUEDA_MS);
-  if (USAR_SUENO && hubGuardado && !radioActiva && (colaTam > 0 || tocaLatido || tocaBuscar || pirPendiente)) {
+  bool tocaBuscar = !enlazado && ahora - tUltimaBusqueda >= intervaloBusqueda;
+  if (puedeDormir(ahora) && !radioActiva && (colaTam > 0 || tocaLatido || tocaBuscar || pirPendiente)) {
     if (!radioEncender()) delay(1000);
   }
   aplicarArmado();
@@ -802,9 +901,15 @@ void loop() {
   if (radioActiva && tocaBuscar) {
     tUltimaBusqueda = ahora;
     if (!hubGuardado) {
-      if (buscarEmparejamiento()) {
+      if (RECIBIR_LLAVE_AUTOMATICA && USAR_CIFRADO && !cifradoActivo) {
+        buscarLlave();   // si la recibe, la guarda y reinicia
+        intervaloBusqueda = min(intervaloBusqueda * 2, BUSQUEDA_MAX_SIN_PAREJA_MS);
+      } else if (buscarEmparejamiento()) {
         guardarHub();
         enlazado = true;
+        intervaloBusqueda = INTERVALO_BUSQUEDA_MS;
+      } else {
+        intervaloBusqueda = min(intervaloBusqueda * 2, BUSQUEDA_MAX_SIN_PAREJA_MS);
       }
     } else {
       enlazado = buscarCanal();
@@ -836,7 +941,7 @@ void loop() {
   esperarArmado();
   resolverPirPendiente();
 
-  if (!USAR_SUENO || !hubGuardado || ahora < VENTANA_CONSOLA_MS) {
+  if (!puedeDormir(ahora) || ahora < VENTANA_CONSOLA_MS) {
     indicarLed(enlazado);
     delay(5);
     return;

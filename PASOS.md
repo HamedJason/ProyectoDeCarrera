@@ -401,6 +401,8 @@ abre y el ESP32 lo lee como apertura.
 | GPIO 5 | OUT |
 | GND | GND |
 
+(Esto aplica solo si lees el sensor directo en el concentrador con `USAR_SENSORES_LOCALES = true`; en un C3 el AM312 va al GPIO 4.)
+
 El AM312 entrega 3.3 V en su salida, por lo que se conecta directo sin divisor.
 No tiene potenciómetros de ajuste como el HC-SR501: su retardo es fijo de unos
 2 segundos y su sensibilidad no se modifica. Por eso el firmware agrega un
@@ -413,52 +415,67 @@ falsos positivos.
 
 ### Separar los sensores en un ESP32-C3 (ESP-NOW)
 
-Arquitectura: el ESP32-C3 lee el MC-38 y el AM312 y manda cada evento por
-ESP-NOW al ESP32 receptor, que sigue siendo el único conectado al Wi-Fi y al
+Arquitectura: cada ESP32-C3 lee **un** sensor (MC-38 o AM312) y manda cada evento por
+ESP-NOW al ESP32 concentrador, que sigue siendo el único conectado al Wi-Fi y al
 backend y el que decide la alarma.
 
 ```
-[MC-38 + AM312] -> ESP32-C3 --ESP-NOW--> ESP32 receptor --Wi-Fi--> backend
+[MC-38 o AM312] -> ESP32-C3 --ESP-NOW (cifrado)--> ESP32 concentrador --Wi-Fi--> backend
 ```
 
-**Conexiones del C3** (pines editables en `firmware/nodo_c3/nodo_c3.ino`):
+**Conexiones del C3** (pin editable en `firmware/nodo_c3/nodo_c3.ino`):
 
 | Sensor | Pin del sensor | Pin del ESP32-C3 |
 |---|---|---|
-| MC-38 puerta | un cable | GPIO 4 |
-| MC-38 puerta | otro cable | GND |
-| MC-38 ventana | un cable | GPIO 3 |
-| MC-38 ventana | otro cable | GND |
+| MC-38 (puerta o ventana) | un cable | GPIO 4 |
+| MC-38 (puerta o ventana) | otro cable | GND |
 | AM312 | VCC | 3V3 (o 5V) |
-| AM312 | VOUT | GPIO 5 |
+| AM312 | OUT | GPIO 4 |
 | AM312 | GND | GND |
 
-En el C3 evita los GPIO 2, 8 y 9 (arranque) y el 18 y 19 (USB).
+Los dos sensores comparten el GPIO 4, por eso cada C3 lleva uno solo. En el sketch
+se elige con `USA_CONTACTOS` (puerta o ventana, valor por defecto) o `USA_PIR`
+(movimiento): activa uno y apaga el otro. En el C3 evita los GPIO 2, 8 y 9 (arranque)
+y el 18 y 19 (USB).
 
-**Puesta en marcha, en este orden:**
+#### Puesta en marcha (sin teclear nada en los C3)
 
-1. Carga `firmware/nodo_sensor/nodo_sensor.ino` en el ESP32 receptor y configúralo por comandos (paso 6.2).
-2. Carga `firmware/nodo_c3/nodo_c3.ino` en el C3 (placa *ESP32C3 Dev Module*, con *USB CDC On Boot* activado para ver el monitor serie). No hay nada que editar: no lleva MAC ni red.
-3. En el monitor serie del receptor escribe `emparejar`. Se abre una ventana de 2 minutos; el C3 lo busca solo y ambos imprimen que quedaron enlazados (`[Emparejar] Nodo enlazado: c3-xxxxxx`). El C3 guarda la MAC del receptor y ya no vuelve a necesitar el emparejamiento.
-4. Espera 45 s a que el PIR se estabilice. El receptor mostrará `[ESP-NOW] evento de c3-xxxxxx: ...` con cada apertura o movimiento.
+1. Carga `firmware/nodo_sensor/nodo_sensor.ino` en el concentrador y configúralo por comandos (paso 6.2: `wifi`, `clave`, `token`, `servidor`).
+2. Carga `firmware/nodo_c3/nodo_c3.ino` en cada C3 (placa *ESP32C3 Dev Module*, con *USB CDC On Boot* activado si quieres ver el monitor serie). No hay nada que editar: no lleva MAC, red ni llave.
+3. **Reinicia el concentrador sin nodos emparejados.** Al arrancar abre solo la ventana de emparejar durante **10 minutos** y el LED de la placa (GPIO 2) parpadea rápido mientras esté abierta.
+4. **Enciende los C3** (basta con darles corriente). Cada uno pide la llave de cifrado al concentrador, la guarda, se reinicia y se empareja solo. En el monitor del concentrador verás `[Emparejar] Llave entregada al C3 ...` y luego `[Emparejar] Nodo enlazado: c3-xxxxxx`.
+5. Espera 45 s a que el PIR se estabilice (si es un C3 con movimiento). El concentrador mostrará `[ESP-NOW] evento de c3-xxxxxx: ...` con cada apertura o movimiento. Los sensores y nodos aparecen solos en la aplicación.
 
-El receptor solo acepta los C3 emparejados; si llega un paquete de uno sin emparejar lo avisa en el monitor. En el C3, el comando `olvidar` borra el emparejamiento (para llevarlo a otro receptor) y `ver` muestra su estado. En el receptor, `nodos` lista los C3 emparejados y `olvidarnodos` los borra.
+Después de eso, **conectar corriente es todo**: un C3 ya configurado se reconecta solo al concentrador, aunque cambie el canal del router o el concentrador tarde en encender.
 
-El C3 busca solo el canal del receptor (el del router) y lo vuelve a buscar si cambia. Si el receptor está apagado, guarda hasta 16 eventos y los manda al volver.
+**Agregar otro C3 después.** El concentrador ya tiene nodos, así que no abre la ventana por sí solo. Mantén presionado el botón **BOOT** del concentrador **3 segundos** (o escribe `emparejar` en su monitor): el LED parpadea 2 minutos. Enciende el C3 nuevo en ese lapso.
 
-**Más contactos (otra puerta o ventana).** En `nodo_c3.ino` añade una línea a la tabla `CONTACTOS` con un identificador único y un pin libre, por ejemplo `{ "sensor-ventana-02", "cocina", 6 }` (hasta 6 contactos). Recarga el C3 y el sensor aparece solo en la aplicación; ahí eliges si es puerta o ventana. El receptor admite hasta 8 sensores remotos.
+**Cambios de planes.**
 
-Con los mismos `sensorId` (`sensor-puerta-01`, `pir-sala-01`) la aplicación conserva los nombres y el historial.
-Si quieres que el receptor también lea sensores propios, pon `USAR_SENSORES_LOCALES = true`.
+| Quiero | Hago |
+|---|---|
+| Llevar un C3 a otro concentrador | En el C3: `fabrica` (borra concentrador y llave y reinicia). Luego abre la ventana en el otro concentrador. |
+| Borrar todos los C3 del concentrador | `olvidarnodos` en el concentrador. |
+| Ver quién está emparejado | `nodos` en el concentrador, `ver` en el C3. |
+| Cambiar la llave de todo el sistema | `llave nueva` en el concentrador, `olvidarnodos`, y `fabrica` en cada C3. |
 
-**Cifrado ESP-NOW (opcional, hasta 6 nodos).** ESP-NOW cifra con AES-CCM usando dos claves de 16 caracteres: la PMK (maestra) y la LMK (de cada par). Para activarlo:
+**Comportamiento del C3 sin concentrador.** Busca despierto durante 3 minutos (para que se pueda usar el monitor serie) y después duerme entre intentos, cada vez más espaciados hasta 20 s. Para usar sus comandos pasados esos 3 minutos, reinícialo. Con un concentrador guardado duerme siempre y la búsqueda se va espaciando hasta 60 s; tras 3 envíos fallidos seguidos vuelve a rastrear los 13 canales.
 
-1. En `nodo_c3.ino` y en `nodo_sensor.ino` pon `USAR_CIFRADO = true`.
-2. **Cambia `CLAVE_PMK` y `CLAVE_LMK`** por 16 caracteres propios, iguales en el receptor y en todos los C3. Las que trae el código están en el repositorio y no son secretas.
-3. Carga el receptor y los C3 y empareja como siempre (`emparejar`). El receptor registra cada C3 emparejado como par cifrado; ya no hay lista de MACs que editar.
-4. Si ya habías emparejado antes de activar el cifrado, usa `olvidarnodos` en el receptor y `olvidar` en cada C3, y empareja de nuevo.
+**Si el C3 no se empareja.** Revisa en este orden: que el concentrador tenga la ventana abierta (LED parpadeando o `ver` muestra `Emparejar: abierta`), que esté a pocos metros, y que el monitor del C3 muestre `[Llave] Sin llave: se pide al concentrador`. Si el C3 dice `Este firmware no trae ECDH`, tu versión del core de ESP32 no incluye esa parte de mbedtls: copia la llave a mano (ver abajo).
 
-Limitaciones: el cifrado protege el contenido (nadie puede leer ni falsificar un evento sin la LMK), pero ESP-NOW no avisa al receptor si un paquete llegó cifrado o no, así que la lista de MACs por sí sola no frena a quien clone una MAC. Es un nivel razonable para la prueba de concepto; para producción se agregaría un contador firmado. Con el cifrado activo el límite es de 6 nodos C3 por receptor.
+#### Cifrado
+
+El tráfico ESP-NOW va cifrado (AES-CCM) y cada evento lleva una firma y un número de secuencia, de modo que un paquete falsificado o repetido se descarta. Todas las claves salen de una **llave maestra de 16 bytes** que el concentrador genera al azar la primera vez que arranca. No hay claves escritas en el código.
+
+La llave llega al C3 por radio durante la ventana de emparejar: el C3 y el concentrador generan un par de claves efímeras (ECDH P-256), derivan un secreto común y el concentrador manda la llave cifrada y con etiqueta de autenticación. Quien escuche el aire no puede leerla ni alterarla sin que el C3 la rechace.
+
+**Limitación honesta.** El primer emparejamiento confía en quien conteste primero (confianza en el primer uso). Un atacante presente justo mientras tienes la ventana abierta, y que además se adelante al concentrador real, podría entregarle al C3 una llave suya. Por eso la ventana solo está abierta cuando tú la abres (o los primeros 10 min con cero nodos) y se cierra sola. Una vez emparejado, ya no hay forma de suplantar al concentrador sin la llave. Para producción se cambiaría por un código impreso o un QR en cada nodo.
+
+**Llave a mano (alternativa).** Si prefieres no usar la entrega automática (`RECIBIR_LLAVE_AUTOMATICA = false` en el C3 y `ENTREGAR_LLAVE_AUTOMATICA = false` en el concentrador), muestra la llave con `llave mostrar` en el concentrador y escríbela en el C3 con `llave <32 dígitos hexadecimales>`. Con la llave puesta, el emparejamiento sigue siendo con ventana abierta como arriba. Trátala como una contraseña: no la subas al repositorio.
+
+**Límite:** 6 nodos C3 por concentrador.
+
+**Más contactos en un mismo C3.** Hasta 6 contactos MC-38 por C3 (no con el PIR): añade pines a `PINES_CONTACTOS` en `nodo_c3.ino`. El concentrador admite hasta 8 sensores remotos en total. Con los mismos `sensorId` la aplicación conserva los nombres y el historial. Si quieres que el concentrador también lea sensores propios, pon `USAR_SENSORES_LOCALES = true`.
 
 ### HTTPS en el hub y la cámara (opcional)
 
