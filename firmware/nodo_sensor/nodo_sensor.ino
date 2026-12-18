@@ -9,6 +9,7 @@
 #include <time.h>
 #include "raiz_tls.h"
 #include "cola_flash.h"
+#include "pausa_red.h"
 #include "emparejado.h"
 #include <ArduinoJson.h>
 #include <esp_now.h>
@@ -290,6 +291,9 @@ const unsigned long BLOQUEO_PIR_MS = 8000;
 const unsigned long PIR_ESTABILIZACION_MS = 45000;
 const unsigned long INTERVALO_ESTADO_MS = 2000;
 const unsigned long TIMEOUT_HTTP_MS = 5000;
+// con el router vivo pero sin Internet, cada peticion espera su limite: tras un fallo se pausan unos segundos
+const int  TIMEOUT_CONEXION_MS = 2500;
+const unsigned long PAUSA_SIN_INTERNET_MS = 15000;
 const unsigned long INTERVALO_RECONEXION_MS = 10000;
 const unsigned long DURACION_EMPAREJAR_MS = 120000;
 // sin nodos guardados, la ventana se abre sola al encender
@@ -369,8 +373,24 @@ bool usaHttps() { return cfgServidor.startsWith("https://"); }
 bool hayHora() { return time(nullptr) > 1700000000; }
 
 // Con HTTPS tambien exige hora, para validar el certificado
+PausaRed pausaRed;
 bool redLista() {
-  return WiFi.status() == WL_CONNECTED && cfgToken.length() > 0 && (!usaHttps() || hayHora());
+  return WiFi.status() == WL_CONNECTED && cfgToken.length() > 0 && (!usaHttps() || hayHora())
+         && !pausaRed.enPausa(millis());
+}
+
+// sin respuesta del servidor se pausan las peticiones; cualquier respuesta las reanuda
+void registrarResultadoRed(int codigo) {
+  if (fallaDeRed(codigo)) {
+    if (!pausaRed.enPausa(millis())) {
+      Serial.print("[Red] Sin respuesta del servidor. Se pausan las peticiones ");
+      Serial.print(PAUSA_SIN_INTERNET_MS / 1000);
+      Serial.println(" s; los eventos se guardan en la cola.");
+    }
+    pausaRed.iniciar(millis(), PAUSA_SIN_INTERNET_MS);
+  } else {
+    pausaRed.limpiar();
+  }
 }
 
 //NTP: valida el certificado y fecha cada evento
@@ -399,6 +419,7 @@ WiFiClient& clienteBackend() {
 
 bool enviarAlarma(bool activa, bool silenciosa);
 void sincronizarAlarma();
+void actualizarSalida();
 void iniciarEspNow();
 void registrarPares();
 
@@ -463,6 +484,7 @@ bool enviarRegistro(const RegistroCola& reg, long &latenciaMs) {
 
   HTTPClient http;
   http.setTimeout(TIMEOUT_HTTP_MS);
+  http.setConnectTimeout(TIMEOUT_CONEXION_MS);
   http.setReuse(usaHttps());
   http.begin(clienteBackend(), cfgServidor + "/mediciones");
   http.addHeader("Content-Type", "application/json");
@@ -493,6 +515,7 @@ bool enviarRegistro(const RegistroCola& reg, long &latenciaMs) {
   int codigo = http.POST(cuerpo);
   latenciaMs = (long)(millis() - t0);
   http.end();
+  registrarResultadoRed(codigo);
 
   Serial.print("[POST] registro=");
   Serial.print(reg.numero);
@@ -613,6 +636,8 @@ void procesarEvento(const char* variable, const char* zona,
       tInicioSirena = millis();
       tDisparoAlarma = tInicioSirena;
 
+      // la sirena suena antes de cualquier peticion de red, que sin Internet puede tardar
+      actualizarSalida();
       sincronizarAlarma();
     }
   } else if (esAlarma) {
@@ -643,7 +668,7 @@ void procesarEvento(const char* variable, const char* zona,
 
     Serial.println("   Hay eventos pendientes: se encola para respetar el orden.");
   } else {
-    for (int intento = 1; intento <= MAX_REINTENTOS && !enviado; intento++) {
+    for (int intento = 1; intento <= MAX_REINTENTOS && !enviado && redLista(); intento++) {
       if (intento > 1) { Serial.print("   [Reintento "); Serial.print(intento); Serial.println("]"); delay(500); }
       enviado = enviarRegistro(reg, latencia);
     }
@@ -668,6 +693,7 @@ bool enviarAlarma(bool activa, bool silenciosa) {
 
   HTTPClient http;
   http.setTimeout(TIMEOUT_HTTP_MS);
+  http.setConnectTimeout(TIMEOUT_CONEXION_MS);
   http.setReuse(usaHttps());
   http.begin(clienteBackend(), cfgServidor + "/alarma");
   http.addHeader("Content-Type", "application/json");
@@ -689,6 +715,7 @@ bool enviarAlarma(bool activa, bool silenciosa) {
 
   int codigo = http.POST(cuerpo);
   http.end();
+  registrarResultadoRed(codigo);
 
   Serial.print("[Alarma] Aviso al backend activa=");
   Serial.print(activa ? "true" : "false");
@@ -735,10 +762,12 @@ void consultarEstado() {
 
   HTTPClient http;
   http.setTimeout(TIMEOUT_HTTP_MS);
+  http.setConnectTimeout(TIMEOUT_CONEXION_MS);
   http.setReuse(usaHttps());
   http.begin(clienteBackend(), cfgServidor + "/estado?vivienda_id=" + cfgVivienda);
   http.addHeader("X-Device-Token", cfgToken);
   int codigo = http.GET();
+  registrarResultadoRed(codigo);
 
   if (codigo == 200) {
     JsonDocument doc;
@@ -793,7 +822,7 @@ void actualizarSalida() {
 }
 
 // recepcion ESP-NOW: el callback solo copia el paquete y el ciclo principal lo procesa
-const int CAP_COLA_RX = 8;
+const int CAP_COLA_RX = 32;
 PaqueteSensor colaRx[CAP_COLA_RX];
 uint8_t colaRxMac[CAP_COLA_RX][6];
 int8_t colaRxRssi[CAP_COLA_RX];
@@ -1029,12 +1058,14 @@ void enviarLatidos() {
 
   HTTPClient http;
   http.setTimeout(TIMEOUT_HTTP_MS);
+  http.setConnectTimeout(TIMEOUT_CONEXION_MS);
   http.setReuse(usaHttps());
   http.begin(clienteBackend(), cfgServidor + "/nodos/latido");
   http.addHeader("Content-Type", "application/json");
   http.addHeader("X-Device-Token", cfgToken);
   int codigo = http.POST(cuerpo);
   http.end();
+  registrarResultadoRed(codigo);
 
   Serial.print("[Latido] nodos="); Serial.print(lista.size());
   Serial.print(" codigo="); Serial.println(codigo);
