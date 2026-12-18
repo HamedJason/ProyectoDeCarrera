@@ -70,7 +70,7 @@ Los demas ajustes (cooldowns, ventana de sincronizacion, duracion de la suscripc
    - que al aparecer una persona salga `persona=true` y luego `persona=false` al irse;
    - que el motor diga `EVENTO` y `ALERTA` una sola vez por entrada, no por cada mensaje.
 4. Si todo cuadra, en `deploy/.env`: `ONVIF_ACTIVO=1`, `ONVIF_VIVIENDA_ID`, usuario y clave, `CAMARA_RTSP_ACTIVO=1`;
-   reconstruye (`docker compose up -d --build backend`) y mira `docker logs alarma_backend`.
+   reconstruye **con los dos compose** (`docker compose -f docker-compose.yml -f docker-compose.proxy.yml up -d --build backend`; con solo el primero el dominio deja de responder) y mira `docker logs alarma_backend`.
 
 ## Configuracion recomendada
 
@@ -95,7 +95,7 @@ marca la alarma, avisa con prioridad maxima, pide fotos y enciende la salida aud
   el intruso no haria sonar nada.
 - **Como suena:** la sirena la decide localmente el concentrador cuando un nodo le avisa; el servidor solo refleja
   ese estado. Para la camara se usa lo unico que el concentrador obedece del servidor: la salida audible
-  (`actuador_activo`). El concentrador consulta el estado cada pocos segundos, asi que tarda ese intervalo en sonar.
+  (`actuador_activo`). El concentrador consulta el estado cada 2 s, asi que tarda ese intervalo en sonar.
 - **Se apaga:** sola al cumplirse el tiempo; al apagar la alarma desde la aplicacion; al desarmar; y si el servidor
   se reinicia mientras suena (la alarma queda marcada como de la camara y al arrancar se apaga).
 - **Modo silencioso:** igual que con un sensor, registra y avisa pero no enciende la salida.
@@ -123,7 +123,7 @@ cuadro y el caudal, y sugiere un `CAMARA_VIVO_FPS`. Cada sesion de vista en vivo
 
 ## Pruebas
 
-`npm test` (58 pruebas, ~2 min). Usan una camara ONVIF simulada (`test/camara_onvif_falsa.js`),
+`npm test` en `backend/` (varios minutos). Usan una camara ONVIF simulada (`test/camara_onvif_falsa.js`),
 ffmpeg con una fuente de prueba y, en la de extremo a extremo, PostgreSQL en memoria (PGlite).
 
 Cubren: sincronizacion inicial sin alertas, cambios reales, repetidos, cooldown, desconocido al

@@ -1,6 +1,6 @@
 # Puente de la cámara MC210 con ESP32-S3 (WireGuard hacia el VPS)
 
-Lleva la cámara Tapo MC210 hasta Sentinel Home sin Raspberry Pi y sin tocar el router de la casa.
+Lleva la cámara Mercusys MC210 hasta Sentinel Home sin Raspberry Pi y sin tocar el router de la casa.
 
 ```
 MC210 ──WiFi──► ESP32-S3 (AP + STA, NAT) ──WiFi──► router de casa ──Internet──► VPS OVH
@@ -80,9 +80,10 @@ que falta algo. Por eso este módulo no contiene código C: contiene configuraci
 | `medir_rendimiento.sh` con `ffmpeg` y `ping` simulados (cálculo del caudal) | **Ejecutado** |
 | `foto_camara.sh` sin cámara (falla con código 1, no imprime la clave) | **Ejecutado** |
 | Sintaxis de los comandos del ESP32 | **Verificación estática**: tomada de la wiki oficial; hay dos sintaxis distintas para el nombre en `dhcp_reserve`, por eso no se usa |
-| Claves WireGuard reales, handshake, cifrado | **Pendiente de hardware/VPS** |
-| `portmap … VPN` alcanza a la cámara | **Pendiente de hardware** |
-| Foto RTSP real, ONVIF real, caudal de `stream1` y `stream2` | **Pendiente de hardware** |
+| Claves WireGuard reales, handshake, cifrado | **Verificado en hardware** (túnel arriba con el VPS) |
+| `portmap … VPN` alcanza a la cámara | **Verificado en hardware** (RTSP responde por el túnel) |
+| Foto RTSP real | **Verificado en hardware** (el 401 inicial era la clave de la cámara mal escrita) |
+| ONVIF real, caudal de `stream1` y `stream2` | **Pendiente de medir** (`backend/onvif/probar.js`, `medir_rendimiento.sh`) |
 | Estabilidad en 24 h, reconexión tras cortes de WiFi o de luz | **Pendiente de hardware** |
 
 Los pendientes y sus criterios de aprobación están en `PRUEBAS_HARDWARE.md`.

@@ -22,6 +22,5 @@ captura del candado del navegador en `https://sentinelhome.ddns.net/salud` y el 
 `[POST] ... codigo=201` con la URL `https://...` en el comando `ver`.
 
 ## Si el dominio real es otro
-El dominio de este repositorio aparece de dos maneras en documentos antiguos (`privadaochil.ddns.net` y
-`sentinelhome.ddns.net`). El firmware y los scripts usan `sentinelhome.ddns.net`. Si el que está en producción es
-otro, se cambia con el comando `servidor https://TU_DOMINIO` en el hub o editando `BACKEND_POR_DEFECTO`.
+El firmware, el Caddyfile y los scripts usan `sentinelhome.ddns.net`. Si el que está en producción es otro, se cambia con
+el comando `servidor https://TU_DOMINIO` en el hub o editando `BACKEND_POR_DEFECTO`.

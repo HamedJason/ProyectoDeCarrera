@@ -4,7 +4,7 @@ Solo se pueden obtener con el prototipo y el servidor reales. Cada una correspon
 
 | Anexo | Qué capturar | Cómo |
 |---|---|---|
-| A. Backend desplegado | Respuesta del endpoint de salud | En el navegador abre `https://sentinelhome.ddns.net/salud` (o `curl -s http://sentinelhome.ddns.net:8080/salud`) y toma captura. Debe verse `ok: true` y la base de datos conectada |
+| A. Backend desplegado | Respuesta del endpoint de salud | En el navegador abre `https://sentinelhome.ddns.net/salud` y toma captura. Debe verse `ok: true` y la base de datos conectada |
 | B. Montaje | Fotografía del nodo C3 con los sensores y del hub | Foto clara de ambas placas con los cables a la vista |
 | E. Monitor serie | Hub recibiendo eventos | Arduino IDE, monitor serie a 115200. Abre y cierra el contacto y pasa frente al PIR. Captura las líneas `[ESP-NOW] evento de ...` y `[POST] ... codigo=201` |
 | F. Aplicación | Sensores e historial con datos reales | Captura de pantalla de la app en el teléfono con la lista de sensores y el historial |
