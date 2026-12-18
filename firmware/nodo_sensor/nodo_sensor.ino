@@ -428,6 +428,21 @@ WiFiClient& clienteBackend() {
   return clienteTls;
 }
 
+// Diagnostico de conexion: solo imprime cuando la peticion fue lenta o abrio una conexion nueva,
+// para saber si el servidor deja abierta la conexion TLS (si no, cada peticion paga el handshake).
+const char* CLAVES_DIAG[] = {"Connection"};
+bool hayConexionAbierta() { return usaHttps() && clienteTls.connected(); }
+void informarConexion(const char* quien, bool teniaConexion, long ms, HTTPClient& http) {
+  if (!usaHttps()) return;
+  bool abierta = clienteTls.connected();
+  if (teniaConexion && abierta && ms <= 800) return;
+  Serial.print("[Red] "); Serial.print(quien);
+  Serial.print(": conexion_previa="); Serial.print(teniaConexion ? "si" : "no");
+  Serial.print(" tiempo="); Serial.print(ms);
+  Serial.print(" ms Connection=\""); Serial.print(http.header("Connection"));
+  Serial.print("\" sigue_abierta="); Serial.println(abierta ? "si" : "no");
+}
+
 bool enviarAlarma(bool activa, bool silenciosa);
 void sincronizarAlarma();
 void actualizarSalida();
@@ -535,9 +550,12 @@ bool enviarRegistro(const RegistroCola& reg, long &latenciaMs) {
   String cuerpo;
   serializeJson(doc, cuerpo);
 
+  http.collectHeaders(CLAVES_DIAG, 1);
+  bool teniaConexion = hayConexionAbierta();
   unsigned long t0 = millis();
   int codigo = http.POST(cuerpo);
   latenciaMs = (long)(millis() - t0);
+  informarConexion("registro", teniaConexion, latenciaMs, http);
   http.end();
   registrarResultadoRed(codigo);
 
@@ -754,9 +772,12 @@ bool enviarAlarma(bool activa, bool silenciosa) {
   String cuerpo;
   serializeJson(doc, cuerpo);
 
+  http.collectHeaders(CLAVES_DIAG, 1);
+  bool teniaConexion = hayConexionAbierta();
   unsigned long t0 = millis();
   int codigo = http.POST(cuerpo);
   long latenciaMs = (long)(millis() - t0);
+  informarConexion("alarma", teniaConexion, latenciaMs, http);
   http.end();
   registrarResultadoRed(codigo);
 
@@ -789,7 +810,13 @@ void sincronizarAlarma() {
   alarmaUrgente = false;
   tUltimoReporteAlarma = millis();
   // se guarda lo que se informo: la sirena puede cambiar mientras la peticion esta en curso
-  if (enviarAlarma(deseada, false)) alarmaReportadaActiva = deseada;
+  if (enviarAlarma(deseada, false)) {
+    alarmaReportadaActiva = deseada;
+    // el backend ya acepto la alarma: si luego la ve apagada, la apagaron desde la app.
+    // Antes solo se "confirmaba" al verla activa en un sondeo, y con peticiones lentas ese sondeo
+    // podia no ocurrir nunca: apagar desde la app no detenia la sirena.
+    if (deseada) alarmaConfirmada = true;
+  }
 }
 
 // Lo mas urgente de la red: el aviso de alarma va siempre antes que registros, estado o latidos
@@ -873,7 +900,11 @@ void consultarEstado() {
   http.setReuse(usaHttps());
   http.begin(clienteBackend(), cfgServidor + "/estado?vivienda_id=" + cfgVivienda);
   http.addHeader("X-Device-Token", cfgToken);
+  http.collectHeaders(CLAVES_DIAG, 1);
+  bool teniaConexion = hayConexionAbierta();
+  unsigned long tGet = millis();
   int codigo = http.GET();
+  informarConexion("estado", teniaConexion, (long)(millis() - tGet), http);
   registrarResultadoRed(codigo);
 
   if (codigo == 200) {
@@ -891,6 +922,17 @@ void consultarEstado() {
         Serial.println(sistemaArmado ? "ARMADO" : "DESARMADO");
       }
       guardarEstadoArmado();
+
+      static int alarmaRemotaVista = -1;
+      int alarmaRemotaAhora = alarmaRemota ? 1 : 0;
+      if (sirenaPorAlarma && alarmaRemotaAhora != alarmaRemotaVista) {
+        Serial.print("[Estado] Sirena sonando; el backend reporta alarma_activa=");
+        Serial.print(alarmaRemota ? "true" : "false");
+        Serial.print(" (confirmada=");
+        Serial.print(alarmaConfirmada ? "si" : "no");
+        Serial.println(")");
+      }
+      alarmaRemotaVista = alarmaRemotaAhora;
 
       if (sirenaPorAlarma) {
         if (!sistemaArmado) {
