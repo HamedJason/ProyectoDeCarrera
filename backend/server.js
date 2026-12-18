@@ -918,7 +918,13 @@ app.post('/alarma', async (req, res) => {
       [vivienda_id, activa, texto, sensor_id || null]
     );
 
-    if (activa !== previo.alarma_activa) {
+    // Una alarma del concentrador que sigue "activa" sin cambios desde hace rato quedo huerfana (el concentrador
+    // se reinicio o perdio la red con la sirena sonando). Sin esto, la alarma nueva no avisaba a nadie.
+    const sinCambiosMs = previo.actualizado_en ? Date.now() - new Date(previo.actualizado_en).getTime() : Infinity;
+    const huerfana = activa && previo.alarma_activa && previo.alarma_sensor !== 'camara' && sinCambiosMs > 20000;
+    if (huerfana) console.log('Alarma nueva sobre una alarma que habia quedado activa sin cambios: se avisa de nuevo.');
+
+    if (activa !== previo.alarma_activa || huerfana) {
       await registrarAccion(vivienda_id, activa ? 'alarma_activada' : 'alarma_terminada',
                             previo.alarma_activa, activa, nodo_id || 'dispositivo');
       if (activa) {
