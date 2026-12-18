@@ -371,6 +371,10 @@ uint32_t idArranque = 0;
 
 WiFiClient clienteRed;
 WiFiClientSecure clienteTls;
+// OBJETO UNICO y permanente: el destructor de HTTPClient cierra la conexion del cliente, asi que
+// con un HTTPClient local en cada funcion se cerraba (y se repetia el handshake TLS de ~2.7 s) tras
+// cada peticion. Solo lo usa la tarea de red.
+HTTPClient httpPersistente;
 bool tlsConfigurado = false;
 
 //El esquema de la URL decide HTTP o HTTPS
@@ -521,7 +525,7 @@ void iniciarWiFi() {
 bool enviarRegistro(const RegistroCola& reg, long &latenciaMs) {
   if (!redLista()) return false;
 
-  HTTPClient http;
+  HTTPClient& http = httpPersistente;
   http.setTimeout(TIMEOUT_HTTP_MS);
   http.setConnectTimeout(TIMEOUT_CONEXION_MS);
   http.setReuse(usaHttps());
@@ -750,7 +754,7 @@ void procesarEvento(const char* variable, const char* zona,
 bool enviarAlarma(bool activa, bool silenciosa) {
   if (!redUrgenteLista()) return false;
 
-  HTTPClient http;
+  HTTPClient& http = httpPersistente;
   http.setTimeout(TIMEOUT_HTTP_MS);
   http.setConnectTimeout(TIMEOUT_CONEXION_MS);
   http.setReuse(usaHttps());
@@ -894,7 +898,7 @@ void guardarEstadoArmado() {
 void consultarEstado() {
   if (!redLista()) return;
 
-  HTTPClient http;
+  HTTPClient& http = httpPersistente;
   http.setTimeout(TIMEOUT_HTTP_MS);
   http.setConnectTimeout(TIMEOUT_CONEXION_MS);
   http.setReuse(usaHttps());
@@ -1207,7 +1211,7 @@ void enviarLatidos() {
   String cuerpo;
   serializeJson(doc, cuerpo);
 
-  HTTPClient http;
+  HTTPClient& http = httpPersistente;
   http.setTimeout(TIMEOUT_HTTP_MS);
   http.setConnectTimeout(TIMEOUT_CONEXION_MS);
   http.setReuse(usaHttps());
