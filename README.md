@@ -14,7 +14,7 @@ con sirena, una cámara y una aplicación web instalable (PWA) para armar, vigil
  Nodo C3 (sensor) ──ESP-NOW cifrado──►  Concentrador ESP32 ──HTTPS──►  Backend (Node + Express) ──► PostgreSQL
  MC-38 / AM312       sin Wi-Fi, 2.4 GHz   (sirena local)                 en el VPS, detrás de Caddy
  duerme casi siempre                              ▲                              │
-                                                  └─ consulta el estado cada 2 s ┤
+                                                  └─ consulta el estado cada 1 s ┤
                                                                                  ▼
  Cámara MC210 ─Wi-Fi─► ESP32-S3 (NAT + WireGuard) ──túnel──► Backend (ONVIF + RTSP/ffmpeg)    App web (Vue 3, PWA)
 ```
@@ -32,7 +32,7 @@ con sirena, una cámara y una aplicación web instalable (PWA) para armar, vigil
 
 | Situación | Comportamiento |
 |---|---|
-| Se pierde Internet pero el Wi-Fi sigue | La sirena suena de inmediato (antes de cualquier llamada de red). Los eventos se guardan en una cola en la flash del concentrador (hasta 4,000) y se reenvían en orden con su hora real cuando vuelve la red. Tras un fallo de red el concentrador deja de intentar durante 15 s para no bloquearse. |
+| Se pierde Internet pero el Wi-Fi sigue | La sirena suena de inmediato y de forma continua: tiene su propia tarea y ninguna espera de red la detiene. Los eventos se guardan en una cola en la flash del concentrador (hasta 4,000) y se reenvían en orden con su hora real cuando vuelve la red. Tras un fallo de red el concentrador deja de enviar registros durante 15 s; el aviso de alarma ignora esa pausa y se reintenta cada segundo. |
 | Se va la luz del concentrador | La cola en flash y el estado de armado sobreviven; al volver arranca con el último estado conocido. |
 | El concentrador no está disponible | Cada C3 conserva hasta **64 eventos** en RAM (el más antiguo se descarta si se llena), vuelve a buscar el concentrador (primero en el último canal conocido; un barrido de los 13 canales solo cada 4.º intento) y reintenta cada 15 s o menos mientras tenga eventos pendientes. Al reencontrarlo los envía. Entre intentos duerme. Si el C3 se reinicia o se queda sin batería, esa cola en RAM se pierde. |
 | El backend no responde | El concentrador sigue vigilando y encolando; el aviso "Concentrador sin conexión" llega cuando el servidor deja de recibir sus latidos. |
@@ -180,7 +180,7 @@ tablas de resultados siguen vacías hasta ejecutarlas.
 Límites conocidos:
 
 - La cola de eventos de un C3 vive en RAM: aguanta cortes del concentrador pero no un reinicio del propio C3.
-- El concentrador consulta el estado cada 2 s, así que un cambio hecho desde la aplicación (por ejemplo silenciar la
+- El concentrador consulta el estado cada 1 s, así que un cambio hecho desde la aplicación (por ejemplo silenciar la
   alarma) puede tardar ese intervalo en llegar a la sirena.
 - El respaldo de la base se hace cada 24 h (ver [deploy/RESPALDOS.md](deploy/RESPALDOS.md)).
 - Los archivos `.ino` se prueban en el hardware; en la PC solo corren las pruebas de los módulos (`pruebas_host`).

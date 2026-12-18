@@ -23,7 +23,8 @@ Antes de tocar placas, el servidor se puede probar solo con `simular.js`.
 - Serial a 115200. Esperado: `[WiFi] Conectado`, `[ESP-NOW] Escuchando`, y cada ~30 s el latido con `codigo=200`.
 - `codigo=401` o `403` = token incorrecto. `codigo=-1` = sin ruta al servidor (URL o puerto).
 - En la app, el banner "El concentrador no se comunica" debe desaparecer.
-- Buzzer en GPIO 4: "Probar la sirena" en el engranaje de ajustes debe hacerlo sonar (y parpadear el LED de GPIO 2).
+- Buzzer en GPIO 4: "Probar la sirena" en el engranaje de ajustes debe hacerlo sonar (y encender el LED de GPIO 2).
+- Sirena continua: abre un contacto armado y escucha 10 s; no debe cortarse ni siquiera mientras el monitor imprime `[Alarma] Aviso al backend`. Anota los tiempos `[Tiempo]` y `latencia=`.
   Si solo se oye un "clic", es un buzzer pasivo.
 
 ## 2. Nodo C3 (nodo_c3.ino)

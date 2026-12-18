@@ -165,7 +165,9 @@ El concentrador activa el **GPIO 4** cuando suena la alarma y mueve el LED de la
 
 La bocina se alimenta de la fuente de 12 V a través de los contactos del relevador; el ESP32 solo abre y cierra. "Probar la sirena" en el engranaje de ajustes debe activarla. Si solo se oye un clic, el buzzer es pasivo.
 
-El concentrador activa la sirena **antes** de cualquier llamada de red, así que no depende de Internet. Lo que sí puede tardar hasta ~2 s es obedecer un cambio hecho desde la aplicación (por ejemplo silenciar), porque consulta el estado cada 2 s.
+El concentrador activa la sirena **antes** de cualquier llamada de red, así que no depende de Internet. La sirena y la red corren en tareas separadas (una para el pin de la sirena, otra para todo lo que va al servidor), por eso una espera de red ya no corta el sonido. La sirena suena **continua**; si prefieres pulsos, pon `SALIDA_INTERMITENTE = true` en `nodo_sensor.ino`. Lo que sí puede tardar hasta ~1 s es obedecer un cambio hecho desde la aplicación (por ejemplo silenciar), porque consulta el estado cada 1 s.
+
+El monitor serie muestra cuánto tarda cada paso: `[Tiempo] Evento procesado … ms`, `[Alarma] … latencia=… desde_el_evento=… ms` y `[Tiempo] Del paquete al servidor: … ms`. Si algo vuelve a tardar, copia esas líneas.
 
 ---
 

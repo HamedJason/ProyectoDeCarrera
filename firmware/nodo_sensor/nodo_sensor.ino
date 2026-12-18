@@ -289,7 +289,7 @@ void guardarNodos() {
 const unsigned long DEBOUNCE_MS = 50;
 const unsigned long BLOQUEO_PIR_MS = 8000;
 const unsigned long PIR_ESTABILIZACION_MS = 45000;
-const unsigned long INTERVALO_ESTADO_MS = 2000;
+const unsigned long INTERVALO_ESTADO_MS = 1000;
 const unsigned long TIMEOUT_HTTP_MS = 5000;
 // con el router vivo pero sin Internet, cada peticion espera su limite: tras un fallo se pausan unos segundos
 const int  TIMEOUT_CONEXION_MS = 2500;
@@ -305,9 +305,12 @@ const int  MAX_ENVIOS_POR_PASADA = 5;
 //Tope de la sirena si nadie la apaga
 const unsigned long DURACION_SIRENA_MS = 30000;
 
-const bool SALIDA_INTERMITENTE = true;
+// false = sirena continua mientras dure la alarma; true = pulsos de INTERVALO_PARPADEO_MS
+const bool SALIDA_INTERMITENTE = false;
 const unsigned long INTERVALO_PARPADEO_MS = 300;
 const unsigned long INTERVALO_REPORTE_ALARMA_MS = 1000;
+// un aviso de alarma silenciosa que no logra salir se sigue intentando este tiempo
+const unsigned long VIGENCIA_AVISO_SILENCIOSO_MS = 30000;
 
 bool pirListo = false;
 
@@ -321,20 +324,20 @@ unsigned long contadorRegistro = 0;
 unsigned long enviosExitosos = 0;
 unsigned long enviosFallidos = 0;
 
-bool salidaManual    = false;
+volatile bool salidaManual = false;
 
-bool sirenaPorAlarma = false;
-unsigned long tInicioSirena = 0;
+volatile bool sirenaPorAlarma = false;
+volatile unsigned long tInicioSirena = 0;
 
 //la alarma se decide aqui y despues se informa al backend
-bool alarmaReportadaActiva = false;
-bool alarmaConfirmada = false;
+volatile bool alarmaReportadaActiva = false;
+volatile bool alarmaConfirmada = false;
 char motivoAlarma[20] = "";
 char zonaAlarma[20]   = "";
 char sensorAlarma[24] = "";
 char nodoAlarma[16]   = "";
 unsigned long tUltimoReporteAlarma = 0;
-unsigned long tDisparoAlarma = 0;
+volatile unsigned long tDisparoAlarma = 0;
 
 bool wifiEstabaConectado = false;
 unsigned long tUltimoIntentoWiFi = 0;
@@ -377,6 +380,12 @@ PausaRed pausaRed;
 bool redLista() {
   return WiFi.status() == WL_CONNECTED && cfgToken.length() > 0 && (!usaHttps() || hayHora())
          && !pausaRed.enPausa(millis());
+}
+
+// Las alarmas ignoran la pausa: ya no bloquean la sirena (van en su propia tarea) y un fallo suelto
+// no debe retrasar el aviso 15 s
+bool redUrgenteLista() {
+  return WiFi.status() == WL_CONNECTED && cfgToken.length() > 0 && (!usaHttps() || hayHora());
 }
 
 // sin respuesta del servidor se pausan las peticiones; cualquier respuesta las reanuda
@@ -601,6 +610,41 @@ void guardarDatosAlarma(const char* variable, const char* zona, const char* sens
   strncpy(nodoAlarma, nodoId, sizeof(nodoAlarma) - 1);       nodoAlarma[sizeof(nodoAlarma) - 1] = '\0';
 }
 
+// ---- Puente entre el ciclo principal y la tarea de red ----
+// El ciclo principal nunca espera a la red: deja el registro en esta cola y la tarea de red lo envia.
+struct EntradaSalida {
+  RegistroCola reg;
+  unsigned long tEntrada;   // cuando llego el paquete (ms)
+};
+const int CAP_SALIDA_RED = 16;
+EntradaSalida colaSalidaRed[CAP_SALIDA_RED];
+volatile int salRedEscribir = 0;
+volatile int salRedLeer = 0;
+unsigned long descartadosSalidaRed = 0;
+
+unsigned long tEntradaEvento = 0;        // cuando llego (ESP-NOW) el paquete que se esta procesando
+volatile bool alarmaUrgente = false;     // hay una alarma nueva: se avisa sin esperar el intervalo
+volatile bool silenciosaPendiente = false;
+unsigned long tSilenciosa = 0;
+unsigned long tUltimoIntentoSilenciosa = 0;
+
+bool encolarParaRed(const RegistroCola& reg, unsigned long tEntrada) {
+  // la tarea de red vacia esta cola al instante; la espera solo ocurre si va muy atrasada
+  for (int i = 0; i < 200; i++) {
+    int sig = (salRedEscribir + 1) % CAP_SALIDA_RED;
+    if (sig != salRedLeer) {
+      colaSalidaRed[salRedEscribir].reg = reg;
+      colaSalidaRed[salRedEscribir].tEntrada = tEntrada;
+      __sync_synchronize();
+      salRedEscribir = sig;
+      return true;
+    }
+    delay(10);
+  }
+  descartadosSalidaRed++;
+  return false;
+}
+
 // Suena solo si esta armado, es alarma y no hay modo silencioso; siempre se registra
 void procesarEvento(const char* variable, const char* zona,
                     const char* sensorId, const char* nodoId, int valor, bool esAlarma) {
@@ -624,21 +668,21 @@ void procesarEvento(const char* variable, const char* zona,
     guardarDatosAlarma(variable, zona, sensorId, nodoId);
     if (modoSilencioso) {
       Serial.println("   ALARMA en modo silencioso. Se notifica sin activar la salida.");
-      tDisparoAlarma = millis();
-      enviarAlarma(true, true);
+      tDisparoAlarma = tEntradaEvento ? tEntradaEvento : millis();
+      tUltimoIntentoSilenciosa = millis() - INTERVALO_REPORTE_ALARMA_MS;
+      tSilenciosa = millis();
+      silenciosaPendiente = true;   // la tarea de red lo envia de inmediato
     } else {
       Serial.println("   ALARMA. Se activa la salida audible.");
       if (!sirenaPorAlarma) {
         alarmaConfirmada = false;
         alarmaReportadaActiva = false;
       }
-      sirenaPorAlarma = true;
       tInicioSirena = millis();
-      tDisparoAlarma = tInicioSirena;
-
-      // la sirena suena antes de cualquier peticion de red, que sin Internet puede tardar
-      actualizarSalida();
-      sincronizarAlarma();
+      tDisparoAlarma = tEntradaEvento ? tEntradaEvento : tInicioSirena;
+      alarmaUrgente = true;
+      // la tarea de la sirena la enciende en menos de 10 ms y la de red avisa al backend
+      sirenaPorAlarma = true;
     }
   } else if (esAlarma) {
     Serial.println("   Sistema desarmado. Solo se registra el evento.");
@@ -658,38 +702,20 @@ void procesarEvento(const char* variable, const char* zona,
   strncpy(reg.sensorId, sensorId, sizeof(reg.sensorId) - 1);
   strncpy(reg.nodoId, nodoId, sizeof(reg.nodoId) - 1);
 
-  bool enviado = false;
-  long latencia = 0;
-
-  if (!redLista()) {
-    Serial.println("   Sin conexion. El evento se conserva en la cola.");
-  //Si ya hay eventos esperando, este va detras para respetar el orden
-  } else if (eventosPendientes() > 0) {
-
-    Serial.println("   Hay eventos pendientes: se encola para respetar el orden.");
-  } else {
-    for (int intento = 1; intento <= MAX_REINTENTOS && !enviado && redLista(); intento++) {
-      if (intento > 1) { Serial.print("   [Reintento "); Serial.print(intento); Serial.println("]"); delay(500); }
-      enviado = enviarRegistro(reg, latencia);
-    }
+  // la red va en otra tarea: aqui solo se deja el registro en la cola de salida
+  if (!encolarParaRed(reg, tEntradaEvento ? tEntradaEvento : millis())) {
+    Serial.println("   AVISO: la cola hacia la red esta llena. No se pudo encolar este evento.");
   }
-
-  if (enviado) {
-    enviosExitosos++;
-  } else {
-    enviosFallidos++;
-    guardarEnBuffer(reg);
+  if (tEntradaEvento) {
+    Serial.print("[Tiempo] Evento procesado ");
+    Serial.print((long)(millis() - tEntradaEvento));
+    Serial.println(" ms despues de llegar el paquete.");
   }
-
-  Serial.print("[Contadores] exitosos=");
-  Serial.print(enviosExitosos);
-  Serial.print(" fallidos=");
-  Serial.println(enviosFallidos);
 }
 
 // POST /alarma; silenciosa = solo notificar (no hay sirena que apagar)
 bool enviarAlarma(bool activa, bool silenciosa) {
-  if (!redLista()) return false;
+  if (!redUrgenteLista()) return false;
 
   HTTPClient http;
   http.setTimeout(TIMEOUT_HTTP_MS);
@@ -713,7 +739,9 @@ bool enviarAlarma(bool activa, bool silenciosa) {
   String cuerpo;
   serializeJson(doc, cuerpo);
 
+  unsigned long t0 = millis();
   int codigo = http.POST(cuerpo);
+  long latenciaMs = (long)(millis() - t0);
   http.end();
   registrarResultadoRed(codigo);
 
@@ -721,19 +749,83 @@ bool enviarAlarma(bool activa, bool silenciosa) {
   Serial.print(activa ? "true" : "false");
   Serial.print(silenciosa ? " (silenciosa)" : "");
   Serial.print(" codigo=");
-  Serial.println(codigo);
+  Serial.print(codigo);
+  Serial.print(" latencia=");
+  Serial.print(latenciaMs);
+  Serial.print(" ms");
+  if (activa && tDisparoAlarma) {
+    Serial.print(" desde_el_evento=");
+    Serial.print((long)(millis() - tDisparoAlarma));
+    Serial.print(" ms");
+  }
+  Serial.println();
 
   return (codigo == 200);
 }
 
 //mantiene al backend al tanto de si la alarma suena; sin red queda pendiente
 void sincronizarAlarma() {
-  if (alarmaReportadaActiva == sirenaPorAlarma) return;
-  if (!redLista()) return;
-  if (millis() - tUltimoReporteAlarma < INTERVALO_REPORTE_ALARMA_MS) return;
+  bool deseada = sirenaPorAlarma;
+  if (alarmaReportadaActiva == deseada) return;
+  if (!redUrgenteLista()) return;
+  // una alarma nueva sale sin esperar; los reintentos si respetan el intervalo
+  if (!alarmaUrgente && millis() - tUltimoReporteAlarma < INTERVALO_REPORTE_ALARMA_MS) return;
 
+  alarmaUrgente = false;
   tUltimoReporteAlarma = millis();
-  if (enviarAlarma(sirenaPorAlarma, false)) alarmaReportadaActiva = sirenaPorAlarma;
+  // se guarda lo que se informo: la sirena puede cambiar mientras la peticion esta en curso
+  if (enviarAlarma(deseada, false)) alarmaReportadaActiva = deseada;
+}
+
+// Lo mas urgente de la red: el aviso de alarma va siempre antes que registros, estado o latidos
+void atenderAlarmaUrgente() {
+  if (silenciosaPendiente) {
+    if (millis() - tSilenciosa > VIGENCIA_AVISO_SILENCIOSO_MS) {
+      silenciosaPendiente = false;
+      Serial.println("[Alarma] Aviso silencioso descartado: no se pudo enviar a tiempo.");
+    } else if (redUrgenteLista() && millis() - tUltimoIntentoSilenciosa >= INTERVALO_REPORTE_ALARMA_MS) {
+      tUltimoIntentoSilenciosa = millis();
+      if (enviarAlarma(true, true)) silenciosaPendiente = false;
+    }
+  }
+  sincronizarAlarma();
+}
+
+// Envia un registro con reintentos; si no sale (o hay cola pendiente) lo guarda para despues
+void despacharRegistro(const RegistroCola& reg, unsigned long tEntrada) {
+  bool enviado = false;
+  long latencia = 0;
+
+  if (!redLista()) {
+    Serial.println("   Sin conexion. El evento se conserva en la cola.");
+  // Si ya hay eventos esperando, este va detras para respetar el orden
+  } else if (eventosPendientes() > 0) {
+    Serial.println("   Hay eventos pendientes: se encola para respetar el orden.");
+  } else {
+    for (int intento = 1; intento <= MAX_REINTENTOS && !enviado && redLista(); intento++) {
+      if (intento > 1) { Serial.print("   [Reintento "); Serial.print(intento); Serial.println("]"); delay(500); }
+      atenderAlarmaUrgente();
+      enviado = enviarRegistro(reg, latencia);
+    }
+  }
+
+  if (enviado) {
+    enviosExitosos++;
+    Serial.print("[Tiempo] Del paquete al servidor: ");
+    Serial.print((long)(millis() - tEntrada));
+    Serial.print(" ms (el envio tomo ");
+    Serial.print(latencia);
+    Serial.print(" ms). Heap libre: ");
+    Serial.println(ESP.getFreeHeap());
+  } else {
+    enviosFallidos++;
+    guardarEnBuffer(reg);
+  }
+
+  Serial.print("[Contadores] exitosos=");
+  Serial.print(enviosExitosos);
+  Serial.print(" fallidos=");
+  Serial.println(enviosFallidos);
 }
 
 void apagarAlarmaLocal(const char* motivo) {
@@ -826,6 +918,7 @@ const int CAP_COLA_RX = 32;
 PaqueteSensor colaRx[CAP_COLA_RX];
 uint8_t colaRxMac[CAP_COLA_RX][6];
 int8_t colaRxRssi[CAP_COLA_RX];
+unsigned long colaRxMs[CAP_COLA_RX];
 volatile int rxEscribir = 0;
 volatile int rxLeer = 0;
 
@@ -911,6 +1004,7 @@ void guardarPaqueteRx(const uint8_t* mac, const uint8_t* datos, int largo, int r
   memcpy(&colaRx[rxEscribir], datos, sizeof(PaqueteSensor));
   memcpy(colaRxMac[rxEscribir], mac, 6);
   colaRxRssi[rxEscribir] = (int8_t)rssi;
+  colaRxMs[rxEscribir] = millis();
   rxEscribir = sig;
 }
 
@@ -1133,10 +1227,13 @@ void atenderRemotos() {
     PaqueteSensor p;
     uint8_t mac[6];
     int8_t rssi = colaRxRssi[rxLeer];
+    unsigned long tLlegada = colaRxMs[rxLeer];
     memcpy(&p, &colaRx[rxLeer], sizeof(p));
     memcpy(mac, colaRxMac[rxLeer], 6);
     rxLeer = (rxLeer + 1) % CAP_COLA_RX;
+    tEntradaEvento = tLlegada;
     procesarPaqueteRemoto(p, mac, rssi);
+    tEntradaEvento = 0;
   }
 }
 
@@ -1430,6 +1527,53 @@ void iniciarEspNow() {
   Serial.println("[ESP-NOW] Escuchando nodos C3.");
 }
 
+// ---- Tareas ----
+// Red: una sola tarea hace TODA la comunicacion con el backend, asi la conexion TLS queda
+// abierta (el sondeo de /estado cada segundo la mantiene caliente) y la alarma sale sin
+// handshake. Sirena: tarea aparte, para que ninguna espera de red congele el pin.
+bool sacarParaRed(RegistroCola& reg, unsigned long& tEntrada) {
+  if (salRedLeer == salRedEscribir) return false;
+  reg = colaSalidaRed[salRedLeer].reg;
+  tEntrada = colaSalidaRed[salRedLeer].tEntrada;
+  __sync_synchronize();
+  salRedLeer = (salRedLeer + 1) % CAP_SALIDA_RED;
+  return true;
+}
+
+void tareaRed(void* arg) {
+  for (;;) {
+    atenderAlarmaUrgente();
+
+    RegistroCola reg;
+    unsigned long tEntrada = 0;
+    if (sacarParaRed(reg, tEntrada)) {
+      despacharRegistro(reg, tEntrada);
+      continue;
+    }
+
+    if (redLista() && eventosPendientes() > 0) intentarVaciarBuffer();
+    atenderLatidos();
+
+    if (millis() - tUltimoEstado >= INTERVALO_ESTADO_MS) {
+      tUltimoEstado = millis();
+      consultarEstado();
+    }
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+}
+
+void tareaSalida(void* arg) {
+  for (;;) {
+    actualizarSalida();
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
+void iniciarTareas() {
+  xTaskCreate(tareaSalida, "salida", 4096, nullptr, 2, nullptr);
+  xTaskCreate(tareaRed, "red", 12288, nullptr, 1, nullptr);
+}
+
 //arranque: pines, configuracion, llave, cola en flash y Wi-Fi
 void setup() {
   Serial.begin(115200);
@@ -1477,6 +1621,7 @@ void setup() {
   if (numPareados == 0) abrirEmparejamiento(DURACION_EMPAREJAR_INICIAL_MS);
   else Serial.println("[Emparejar] Para agregar otro C3 manten BOOT 3 s o escribe emparejar.");
   Serial.println("Escribe ayuda para ver los comandos.");
+  iniciarTareas();
 }
 
 // ciclo: sensores locales, paquetes de los C3, red, estado y salida
@@ -1496,7 +1641,9 @@ void loop() {
       c.estable = lectura;
 
       int valor = (c.estable == HIGH) ? 1 : 0;
+      tEntradaEvento = millis();
       procesarEvento("estado_puerta", c.zona, c.sensorId, NODO_ID, valor, valor == 1);
+      tEntradaEvento = 0;
     }
   }
 
@@ -1532,7 +1679,9 @@ void loop() {
 
         if (p.tUltimo == 0 || millis() - p.tUltimo > BLOQUEO_PIR_MS) {
           p.tUltimo = millis();
+          tEntradaEvento = millis();
           procesarEvento("movimiento", p.zona, p.sensorId, NODO_ID, 1, true);
+          tEntradaEvento = 0;
         } else {
           Serial.println("   Ignorado por el bloqueo entre eventos de movimiento.");
         }
@@ -1544,19 +1693,10 @@ void loop() {
   atenderEmparejamiento();
   atenderEntregaLlave();
   atenderBotonEmparejar();
-  atenderLatidos();
 
   atenderWiFi();
-  if (redLista() && eventosPendientes() > 0) intentarVaciarBuffer();
   avisarConfigIncompleta();
 
-  if (millis() - tUltimoEstado > INTERVALO_ESTADO_MS) {
-    tUltimoEstado = millis();
-    consultarEstado();
-  }
-
-  actualizarSalida();
-  sincronizarAlarma();
-
+  // la red (alarma, registros, estado, latidos) y la sirena corren en sus propias tareas
   delay(10);
 }
