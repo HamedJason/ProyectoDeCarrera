@@ -145,6 +145,7 @@ Comandos del concentrador:
 |---|---|
 | `ver` | Muestra la configuración, el armado, la hora y la cola (la clave y el token salen ocultos). |
 | `wifi`, `clave`, `conectar` | Red; `conectar` reintenta con lo guardado. |
+| `wifi desconectar` / `wifi conectar` | Corta el Wi-Fi sin reconectarse solo, y lo vuelve a conectar. Sirve para probar sin red sin apagar nada; al reiniciar vuelve a conectarse. |
 | `token`, `servidor`, `vivienda` | Destino. `vivienda` solo con el token global antiguo. |
 | `emparejar` | Abre 2 minutos para enlazar C3 (`emparejar cancelar` la cierra). Igual que mantener **BOOT** 3 s. |
 | `nodos`, `olvidarnodos` | Lista o borra los C3 emparejados. |

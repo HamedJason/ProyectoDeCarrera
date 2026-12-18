@@ -340,6 +340,8 @@ unsigned long tUltimoReporteAlarma = 0;
 volatile unsigned long tDisparoAlarma = 0;
 
 bool wifiEstabaConectado = false;
+// el usuario desconecto el Wi-Fi a proposito: no se reconecta hasta "wifi conectar" (o reiniciar)
+volatile bool wifiPausado = false;
 unsigned long tUltimoIntentoWiFi = 0;
 
 volatile bool emparejando = false;
@@ -441,6 +443,9 @@ void conectarWiFi() {
 
 void reconectarWiFi() {
   if (cfgSsid.length() == 0) return;
+  wifiPausado = false;
+  WiFi.setAutoReconnect(true);
+  pausaRed.limpiar();
   Serial.print("[WiFi] Conectando a ");
   Serial.println(cfgSsid);
   WiFi.disconnect();
@@ -448,9 +453,19 @@ void reconectarWiFi() {
   conectarWiFi();
 }
 
+// corta el Wi-Fi y no lo reintenta; ESP-NOW sigue recibiendo y los eventos se guardan en la cola
+void desconectarWiFi() {
+  wifiPausado = true;
+  WiFi.setAutoReconnect(false);
+  WiFi.disconnect(false);
+  wifiEstabaConectado = false;
+  Serial.println("[WiFi] Desconectado a proposito. No se reconecta solo: escribe \"wifi conectar\".");
+  Serial.println("       Los sensores siguen funcionando y los eventos quedan en la cola.");
+}
+
 //reconecta en segundo plano si se cae la red
 void atenderWiFi() {
-  if (cfgSsid.length() == 0) return;
+  if (cfgSsid.length() == 0 || wifiPausado) return;
 
   if (WiFi.status() == WL_CONNECTED) {
     if (!wifiEstabaConectado) {
@@ -1354,7 +1369,8 @@ void mostrarAyuda() {
   Serial.println("Comandos:");
   Serial.println("  wifi NOMBRE      nombre de la red Wi-Fi");
   Serial.println("  clave PASSWORD   clave de la red (sin valor = red abierta)");
-  Serial.println("  conectar         reintenta la conexion con lo guardado");
+  Serial.println("  conectar         reintenta la conexion con lo guardado (igual: wifi conectar)");
+  Serial.println("  wifi desconectar corta el Wi-Fi y no lo reintenta hasta wifi conectar (igual: desconectar)");
   Serial.println("  token hv_...     token de la vivienda");
   Serial.println("  servidor URL     ej. http://dominio:8080 o https://dominio");
   Serial.println("  vivienda ID      solo con el token global antiguo");
@@ -1377,8 +1393,14 @@ void ejecutarComando(String linea) {
   cmd.toLowerCase();
   arg.trim();
 
-  if (cmd == "wifi") {
-    if (arg.length() == 0) { Serial.println("Uso: wifi NOMBRE_DE_LA_RED"); return; }
+  if (cmd == "desconectar") {
+    desconectarWiFi();
+  } else if (cmd == "wifi" && arg.equalsIgnoreCase("desconectar")) {
+    desconectarWiFi();
+  } else if (cmd == "wifi" && arg.equalsIgnoreCase("conectar")) {
+    reconectarWiFi();
+  } else if (cmd == "wifi") {
+    if (arg.length() == 0) { Serial.println("Uso: wifi NOMBRE_DE_LA_RED  (o: wifi desconectar / wifi conectar)"); return; }
     cfgSsid = arg;
     prefs.putString("ssid", cfgSsid);
     Serial.println("Red guardada. Ahora escribe: clave TU_PASSWORD");
