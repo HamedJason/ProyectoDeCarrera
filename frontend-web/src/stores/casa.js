@@ -8,7 +8,7 @@ import { conexion, mostrarAviso, ocultarAviso } from './conexion.js';
 import { alertar, restaurarTitulo } from './avisos.js';
 import { refrescarCamara, reiniciarCamara } from './camara.js';
 
-export const INTERVALO_MS = 2500;
+export const INTERVALO_MS = 1000;
 export const MOVIMIENTO_RECIENTE_S = 12;   // cuanto tiempo se considera "ahora" una deteccion
 
 const estadoInicial = () => ({ armado: false, modo_silencioso: false, actuador_activo: false, alarma_activa: false });
@@ -119,7 +119,7 @@ export function iniciarRefresco() {
   let ciclos = 0;
   temporizador = setInterval(() => {
     refrescar();
-    if (++ciclos % 4 === 0) refrescarCamara();
+    if (++ciclos % 10 === 0) refrescarCamara();   // cada ~10 s, como antes
   }, INTERVALO_MS);
 }
 

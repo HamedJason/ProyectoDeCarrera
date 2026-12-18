@@ -28,7 +28,7 @@ frontend-web/
    ├─ api/cliente.js       fetch con tiempo límite, manejo de sesión caducada y mensajes de error
    ├─ stores/              estado compartido (módulos con refs de Vue)
    │  ├─ sesion.js         usuario, vivienda actual y pantalla
-   │  ├─ casa.js           estado de la alarma, sensores, nodos, historial y actualización periódica
+   │  ├─ casa.js           estado de la alarma, sensores, nodos e historial; consulta al servidor cada 1 s (la cámara cada ~10 s)
    │  ├─ camara.js         cámara, detección, eventos y fotos
    │  ├─ avisos.js         push, sonido, vibración y parpadeo del título
    │  ├─ cuenta.js         iniciar/cerrar sesión, viviendas, invitaciones y token de dispositivos
