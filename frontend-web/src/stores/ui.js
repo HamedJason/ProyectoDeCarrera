@@ -12,12 +12,15 @@ export const ui = reactive({
   tokenPendiente: null,   // token recien generado, que se muestra una sola vez
   foto: false,
   fotoAbierta: null,
-  vivo: false
+  vivo: false,
+  ajustes: false,         // engranaje: modo silencioso, avisos, vivienda y sirena
+  galeria: false,         // fotos y eventos de la camara
+  historial: false        // linea de tiempo completa
 });
 
 export function abrirSensor(s) { ui.sensorEditado = s || null; ui.sensor = true; }
 export function abrirCasas() { ui.casas = true; }
 export function abrirGestion() { if (vivienda.value) ui.gestion = true; }
 export function cerrarTodo() {
-  ui.panel = ui.sensor = ui.casas = ui.gestion = ui.foto = ui.vivo = false;
+  ui.panel = ui.sensor = ui.casas = ui.gestion = ui.foto = ui.vivo = ui.ajustes = ui.galeria = ui.historial = false;
 }

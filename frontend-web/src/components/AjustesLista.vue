@@ -1,7 +1,10 @@
 <script setup>
 import { estado, alternarSilencio, alternarSirena } from '../stores/casa.js';
 import { avisosActivos, notaAvisos, conPush, textoPrueba, alternarAvisos, probarPush } from '../stores/avisos.js';
-import { abrirGestion } from '../stores/ui.js';
+import { ui, abrirGestion } from '../stores/ui.js';
+
+// Se cierra este modal antes de abrir el de la vivienda, para no apilar dos
+function administrar() { ui.ajustes = false; abrirGestion(); }
 </script>
 
 <template>
@@ -38,7 +41,7 @@ import { abrirGestion } from '../stores/ui.js';
         <div class="titulo">Vivienda</div>
         <div class="nota">Miembros, invitaciones y dispositivos</div>
       </div>
-      <button class="boton-texto" @click="abrirGestion">Administrar</button>
+      <button class="boton-texto" @click="administrar">Administrar</button>
     </div>
     <div class="fila">
       <div>

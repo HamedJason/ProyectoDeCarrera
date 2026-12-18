@@ -1,0 +1,52 @@
+/* Engranaje de ajustes: esquina superior izquierda de la tarjeta de estado */
+.escena { position: relative; }
+.ajustes-btn {
+  position: absolute; top: 12px; left: 12px; z-index: 1;
+  display: grid; place-items: center; width: 44px; height: 44px; padding: 0;
+  color: var(--tinta); background: var(--cam-fondo); border: 1.5px solid var(--borde-control); border-radius: 50%;
+  cursor: pointer; transition: transform .2s, background-color .2s;
+}
+.ajustes-btn:hover { background: var(--pino-claro); }
+.ajustes-btn:active { transform: rotate(40deg) scale(.96); }
+.ajustes-btn svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+/* En pantalla estrecha el titular va debajo del engranaje; en ancha el titular queda abajo y hay espacio */
+@media (max-width: 719px) { .escena { padding-top: 68px; } }
+
+/* Franja del historial */
+.acceso-historial {
+  display: flex; align-items: center; justify-content: space-between; gap: 14px; width: 100%;
+  margin: -12px 0 26px; padding: 13px 16px; font: inherit; text-align: left; color: var(--tinta);
+  background: var(--papel); border: 1px solid var(--linea); border-radius: 16px; cursor: pointer;
+  transition: background-color .2s, border-color .2s;
+}
+.acceso-historial:hover { background: var(--pino-claro); }
+.ah-texto { display: grid; gap: 1px; min-width: 0; }
+.ah-texto strong { font-size: 16px; font-weight: 800; letter-spacing: -.01em; }
+.ah-ultimo { font-size: 13px; color: var(--tinta-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.acceso-historial.alarma .ah-ultimo { color: var(--sirena-texto); font-weight: 600; }
+.ah-ver { display: inline-flex; align-items: center; gap: 2px; flex: none; font-size: 14px; font-weight: 700; color: var(--pino); }
+.ah-ver svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+
+/* Modales grandes (galeria e historial) y cabecera comun */
+dialog.hoja.ancha { width: min(620px, calc(100vw - 28px)); max-height: calc(100dvh - 32px); }
+.hoja-cab { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.hoja-cab-texto { min-width: 0; }
+.hoja-cab .nota { margin: 2px 0 0; font-size: 13px; color: var(--tinta-2); }
+.hoja .linea .vacio, .hoja .linea .cargando { padding: 14px 2px; }
+
+/* Pestañas de la galeria */
+.pestanas { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding: 4px; background: var(--yeso); border-radius: 12px; }
+.pestanas button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 40px; padding: 8px;
+  font: inherit; font-size: 15px; font-weight: 700; color: var(--tinta-2); background: transparent; border: 0; border-radius: 9px; cursor: pointer;
+}
+.pestanas button.activa { color: var(--tinta); background: var(--papel); box-shadow: 0 1px 3px var(--sombra-hoja); }
+.pestanas button:focus-visible { outline: 3px solid var(--pino); outline-offset: 2px; }
+.cuenta-pest { font-size: 12px; font-weight: 800; padding: 1px 7px; border-radius: 99px; background: var(--pino-claro); color: var(--pino); }
+.hoja .galeria { margin-top: 4px; }
+.hoja .det-estado { margin-bottom: 4px; }
+.hoja .eventos { margin-top: 4px; }
+.hoja [role=tabpanel][hidden], .hoja [role=tabpanel][style*="display: none"] { display: none; }
+
+/* Boton de la galeria en la tarjeta de la camara: ocupa las dos columnas */
+.cam-btn.ancho { grid-column: 1 / -1; }

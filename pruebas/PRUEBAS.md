@@ -6,7 +6,7 @@ Antes de tocar placas, el servidor se puede probar solo con `simular.js`.
 ## 0. Servidor (sin hardware)
 
 1. Despliega: `cd deploy && ./desplegar_vps.sh` (respalda, actualiza con los dos compose y verifica el acceso publico).
-2. Abre la pagina y crea tu cuenta. Ajustes > Vivienda > Administrar > "Generar token nuevo" y guarda el `hv_...`.
+2. Abre la pagina y crea tu cuenta. engranaje > Vivienda > Administrar > "Generar token nuevo" y guarda el `hv_...`.
 3. Prueba con el simulador (desde cualquier computadora con Node 18+):
    ```
    node pruebas/simular.js --url https://sentinelhome.ddns.net --token hv_XXXX registro
@@ -23,7 +23,7 @@ Antes de tocar placas, el servidor se puede probar solo con `simular.js`.
 - Serial a 115200. Esperado: `[WiFi] Conectado`, `[ESP-NOW] Escuchando`, y cada ~30 s el latido con `codigo=200`.
 - `codigo=401` o `403` = token incorrecto. `codigo=-1` = sin ruta al servidor (URL o puerto).
 - En la app, el banner "El concentrador no se comunica" debe desaparecer.
-- Buzzer en GPIO 4: "Probar la sirena" en Ajustes debe hacerlo sonar (y parpadear el LED de GPIO 2).
+- Buzzer en GPIO 4: "Probar la sirena" en el engranaje de ajustes debe hacerlo sonar (y parpadear el LED de GPIO 2).
   Si solo se oye un "clic", es un buzzer pasivo.
 
 ## 2. Nodo C3 (nodo_c3.ino)
@@ -63,7 +63,7 @@ Push ID recibido en un telefono C ms despues de salir del servidor (1/N).
 
 ## 5. Pruebas de las funciones opcionales
 
-- **Historial desplegable:** con mas de 5 eventos aparece "Ver todo el historial (N)"; despliega, recarga la pagina (debe seguir desplegado) y vuelve a recoger.
+- **Modales:** el engranaje abre los ajustes; "Ver galeria" muestra las fotos y, en la otra pestana, los eventos de la camara; la franja "Historial" abre la linea de tiempo completa. Escape o la X los cierra, y tocar una foto la abre encima de la galeria.
 - **Notificacion con foto:** con la casa armada y la camara encendida, abre una puerta. Deben llegar dos avisos: el de alarma (rapido) y, unos segundos despues, "ALARMA: foto de la camara" con la imagen (Android/escritorio). La URL de la foto sin firma devuelve 401; con firma expirada tambien.
 - **HTTPS:** viene activo por omision; el Serial debe mostrar la hora sincronizada (`ver`) y los envios con codigo 200. Si sale error de certificado, revisa la hora (NTP) y `raiz_tls.h`. Ver `pruebas/HTTPS.md`.
 - **Cifrado ESP-NOW:** siempre activo. Prueba negativa: `olvidarnodos` en el hub; los eventos del C3 dejan de aceptarse hasta volver a emparejarlo.

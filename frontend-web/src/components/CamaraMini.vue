@@ -54,6 +54,9 @@ const sinLinea = computed(() => !(camara.value && camara.value.en_linea));
       <button type="button" class="cam-btn" :disabled="sinLinea || enviandoFoto" @click="solicitarFoto">
         <svg viewBox="0 0 24 24"><path d="M4 8.5A1.5 1.5 0 0 1 5.5 7h2.2l1.2-1.8h6.2L16.3 7h2.2A1.5 1.5 0 0 1 20 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 17.5z" /><circle cx="12" cy="13" r="3.2" /></svg>Tomar foto
       </button>
+      <button type="button" class="cam-btn ancho" aria-haspopup="dialog" @click="ui.galeria = true">
+        <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5" /><circle cx="9" cy="10" r="1.7" /><path d="m21 16-5-5-8 8" /></svg>Ver galería
+      </button>
     </div>
     <div class="cam-nota" aria-live="polite">{{ nota }}</div>
   </div>

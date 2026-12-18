@@ -11,6 +11,7 @@ import './estilos/ajustes-historial.css';
 import './estilos/acceso.css';
 import './estilos/viviendas.css';
 import './estilos/camara.css';
+import './estilos/modales.css';
 import './estilos/haz-alarma.css';
 import './estilos/panel-lateral.css';
 import './estilos/responsivo.css';

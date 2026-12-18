@@ -6,14 +6,15 @@ import BandasAviso from './BandasAviso.vue';
 import EscenaEstado from './EscenaEstado.vue';
 import GrupoSensores from './GrupoSensores.vue';
 import TarjetaSirena from './TarjetaSirena.vue';
-import SeccionCamara from './SeccionCamara.vue';
-import AjustesLista from './AjustesLista.vue';
-import HistorialLista from './HistorialLista.vue';
+import AccesoHistorial from './AccesoHistorial.vue';
 import ZonaPruebas from './ZonaPruebas.vue';
 import DialogoSensor from './DialogoSensor.vue';
 import DialogoCasas from './DialogoCasas.vue';
 import DialogoGestion from './DialogoGestion.vue';
 import DialogoFoto from './DialogoFoto.vue';
+import DialogoAjustes from './DialogoAjustes.vue';
+import DialogoGaleria from './DialogoGaleria.vue';
+import DialogoHistorial from './DialogoHistorial.vue';
 import DialogoVivo from './DialogoVivo.vue';
 import PanelLateral from './PanelLateral.vue';
 import HazAlarma from './HazAlarma.vue';
@@ -32,6 +33,7 @@ const movimiento = computed(() => sensores.value.filter((s) => s.tipo === 'movim
     <AvisoConexion />
     <BandasAviso />
     <EscenaEstado />
+    <AccesoHistorial v-if="vivienda" />
 
     <GrupoSensores titulo="Puertas y ventanas" etiqueta="Puertas y ventanas" :sensores="contactos" />
     <GrupoSensores titulo="Movimiento" etiqueta="Sensores de movimiento" :sensores="movimiento" />
@@ -45,17 +47,17 @@ const movimiento = computed(() => sensores.value.filter((s) => s.tipo === 'movim
     <button class="boton-texto agregar" @click="abrirSensor(null)">+ Agregar sensor</button>
 
     <TarjetaSirena />
-    <SeccionCamara />
 
     <div class="columna">
-      <AjustesLista />
-      <HistorialLista />
       <ZonaPruebas />
     </div>
 
     <DialogoSensor />
     <DialogoCasas />
     <DialogoGestion />
+    <DialogoAjustes />
+    <DialogoGaleria />
+    <DialogoHistorial />
     <DialogoFoto />
     <DialogoVivo />
     <PanelLateral />

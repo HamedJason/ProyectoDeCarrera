@@ -39,7 +39,18 @@ frontend-web/
    └─ estilos/             hojas de estilo por área (base, panel, tarjetas, ilustraciones, diálogos, cámara...)
 ```
 
-Componentes principales: `AccesoView`, `PanelPrincipal`, `BarraSuperior`, `EscenaEstado`, `CamaraMini`,
-`GrupoSensores` / `TarjetaSensor` / `IlustracionSensor`, `TarjetaSirena`, `SeccionCamara`, `AjustesLista`,
-`HistorialLista` y los diálogos `DialogoSensor`, `DialogoCasas`, `DialogoGestion`, `DialogoFoto` y `DialogoVivo`
-(todos sobre `Hoja`, que envuelve a `<dialog>`).
+Componentes principales: `AccesoView`, `PanelPrincipal`, `BarraSuperior`, `EscenaEstado` (con el engranaje de ajustes),
+`CamaraMini` (ver en vivo, tomar foto y ver galería), `AccesoHistorial` (franja con el último evento),
+`GrupoSensores` / `TarjetaSensor` / `IlustracionSensor` y `TarjetaSirena`.
+
+La pantalla principal es corta a propósito: lo que ocupa espacio vive en modales, todos sobre `Hoja` (que envuelve a
+`<dialog>`) y con la cabecera común `CabeceraHoja`:
+
+| Modal | Se abre desde | Contenido |
+|---|---|---|
+| `DialogoAjustes` (usa `AjustesLista`) | Engranaje de la tarjeta de estado | Modo silencioso, avisos en este dispositivo, probar notificación, vivienda y probar la sirena |
+| `DialogoGaleria` | «Ver galería» en la tarjeta de la cámara | Pestañas Fotos y Eventos (personas y movimiento que detectó la cámara) |
+| `DialogoHistorial` | Franja «Historial» | Línea de tiempo completa |
+
+Siguen siendo diálogos aparte `DialogoSensor`, `DialogoCasas`, `DialogoGestion`, `DialogoFoto` y `DialogoVivo`. El estado de
+cuáles están abiertos está en `stores/ui.js`.

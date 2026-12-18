@@ -99,8 +99,8 @@ Las tablas se crean solas al arrancar (migraciones en `backend/migraciones/`, ca
 
 Abre `https://sentinelhome.ddns.net/` en el teléfono o la PC.
 
-1. **Crea tu cuenta.** La primera cuenta hereda las viviendas que ya existan; después el registro se cierra y otras personas entran con un código de invitación (Ajustes → Vivienda → Administrar). `REGISTRO_ABIERTO=true` en `.env` lo abre para cualquiera.
-2. **Genera el token de los dispositivos:** Ajustes → Vivienda → Administrar → *Generar token nuevo*. Guarda el `hv_...`; es el que usa el concentrador.
+1. **Crea tu cuenta.** La primera cuenta hereda las viviendas que ya existan; después el registro se cierra y otras personas entran con un código de invitación (engranaje → Vivienda → Administrar). `REGISTRO_ABIERTO=true` en `.env` lo abre para cualquiera.
+2. **Genera el token de los dispositivos:** engranaje de la tarjeta de estado → Vivienda → Administrar → *Generar token nuevo*. Guarda el `hv_...`; es el que usa el concentrador.
 
 Para instalarla como app: en Android, menú del navegador → *Agregar a la pantalla de inicio*; en iPhone, botón de compartir de Safari → *Añadir a pantalla de inicio* (necesario para recibir notificaciones push en iPhone). Para cambiar de vivienda, se hace desde la propia aplicación.
 
@@ -163,7 +163,7 @@ El concentrador activa el **GPIO 4** cuando suena la alarma y mueve el LED de la
 | 5V o VIN | VCC |
 | GND | GND |
 
-La bocina se alimenta de la fuente de 12 V a través de los contactos del relevador; el ESP32 solo abre y cierra. "Probar la sirena" en Ajustes debe activarla. Si solo se oye un clic, el buzzer es pasivo.
+La bocina se alimenta de la fuente de 12 V a través de los contactos del relevador; el ESP32 solo abre y cierra. "Probar la sirena" en el engranaje de ajustes debe activarla. Si solo se oye un clic, el buzzer es pasivo.
 
 El concentrador activa la sirena **antes** de cualquier llamada de red, así que no depende de Internet. Lo que sí puede tardar hasta ~2 s es obedecer un cambio hecho desde la aplicación (por ejemplo silenciar), porque consulta el estado cada 2 s.
 
@@ -263,7 +263,7 @@ Las pruebas formales con medición, con tablas para llenar, están en `pruebas/P
 
 **Notificación con foto.** Con la casa armada, al sonar la alarma el servidor manda el aviso de inmediato y, cuando la cámara sube la primera foto, un segundo aviso "ALARMA: foto de la cámara". La imagen va en una URL firmada que caduca a los 15 minutos. Android y escritorio muestran la foto en la notificación; iPhone no: al tocarla se abre la app y la foto está en el historial.
 
-**Historial.** La pantalla principal muestra los 5 eventos más recientes; "Ver todo el historial (N)" despliega el resto y la aplicación recuerda la elección en ese navegador.
+**Modales.** La pantalla principal es corta: el engranaje abre los ajustes (modo silencioso, avisos, vivienda, probar la sirena), "Ver galería" en la tarjeta de la cámara abre las fotos y los eventos que detectó, y la franja "Historial" abre la línea de tiempo completa.
 
 ---
 
