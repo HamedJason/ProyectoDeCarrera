@@ -63,6 +63,10 @@ const int POTENCIA_TX_CUARTOS_DBM = 0;
 const unsigned long VENTANA_CONSOLA_MS = 15000;
 const unsigned long ESPERA_ARMADO_MS = 30;
 const unsigned long BUSQUEDA_MAX_MS = 60000;
+// con eventos esperando se reintenta mas seguido para entregarlos pronto al volver el concentrador
+const unsigned long BUSQUEDA_MAX_CON_EVENTOS_MS = 15000;
+// con el canal conocido solo se prueba ese; el barrido de los 13 canales se hace cada 4 intentos
+const int INTENTOS_ENTRE_BARRIDOS = 4;
 const unsigned long ESPERA_CONFIRMACION_MS = 80;
 const unsigned long ESPERA_RESPUESTA_MS = 100;
 const int  REINTENTOS_ENVIO = 3;
@@ -233,6 +237,7 @@ volatile bool armadoRecibido = false;
 volatile int8_t armadoValor = 1;
 bool radioActiva = false;
 int  canalHub = 0;
+int  intentosSinBarrido = 0;
 unsigned long intervaloBusqueda = INTERVALO_BUSQUEDA_MS;
 bool hubo_envio = false;
 
@@ -261,7 +266,8 @@ volatile bool esperandoLlave = false;
 volatile bool entregaRecibida = false;
 #endif
 
-const int CAP_COLA = 16;
+// la RAM se conserva al dormir: caben 64 eventos (~5.7 KB) mientras el concentrador no responde
+const int CAP_COLA = 64;
 PaqueteSensor cola[CAP_COLA];
 int colaTam = 0;
 
@@ -424,21 +430,39 @@ bool enviarUnaVez(const PaqueteSensor &p) {
 }
 
 //con el concentrador ya conocido, prueba los canales 1 a 13
+// saluda al concentrador en un canal; true si contesta
+bool probarCanal(int c) {
+  esp_wifi_set_channel(c, WIFI_SECOND_CHAN_NONE);
+  delay(5);
+  PaqueteSensor hola;
+  llenarPaquete(hola, TIPO_HOLA, "-", "-", "-", 0);
+  for (int i = 0; i < 2; i++) {
+    if (enviarUnaVez(hola)) {
+      Serial.print("[Enlace] Concentrador encontrado en el canal ");
+      Serial.println(c);
+      canalHub = c;
+      intentosSinBarrido = 0;
+      return true;
+    }
+  }
+  return false;
+}
+
+// primero el ultimo canal conocido (barato); si el concentrador esta apagado, barrer los 13 gasta radio en vano
 bool buscarCanal() {
   Serial.println("[Enlace] Buscando el canal del concentrador.");
-  PaqueteSensor hola;
-  for (int c = 1; c <= 13; c++) {
-    esp_wifi_set_channel(c, WIFI_SECOND_CHAN_NONE);
-    delay(5);
-    llenarPaquete(hola, TIPO_HOLA, "-", "-", "-", 0);
-    for (int i = 0; i < 2; i++) {
-      if (enviarUnaVez(hola)) {
-        Serial.print("[Enlace] Concentrador encontrado en el canal ");
-        Serial.println(c);
-        canalHub = c;
-        return true;
-      }
+  if (canalHub > 0) {
+    if (probarCanal(canalHub)) return true;
+    if (++intentosSinBarrido < INTENTOS_ENTRE_BARRIDOS) {
+      Serial.print("[Enlace] Sin respuesta en el canal ");
+      Serial.print(canalHub);
+      Serial.println(". Se reintenta.");
+      return false;
     }
+  }
+  intentosSinBarrido = 0;
+  for (int c = 1; c <= 13; c++) {
+    if (probarCanal(c)) return true;
   }
   Serial.println("[Enlace] Sin respuesta del concentrador. Se reintenta.");
   return false;
@@ -892,6 +916,9 @@ void loop() {
 
   // Con sueno, la radio solo se enciende si hay algo que hacer
   bool tocaLatido = hubGuardado && enlazado && (tUltimoLatido == 0 || ahora - tUltimoLatido >= INTERVALO_LATIDO_MS);
+  if (!enlazado && hubGuardado && colaTam > 0 && intervaloBusqueda > BUSQUEDA_MAX_CON_EVENTOS_MS) {
+    intervaloBusqueda = BUSQUEDA_MAX_CON_EVENTOS_MS;
+  }
   bool tocaBuscar = !enlazado && ahora - tUltimaBusqueda >= intervaloBusqueda;
   if (puedeDormir(ahora) && !radioActiva && (colaTam > 0 || tocaLatido || tocaBuscar || pirPendiente)) {
     if (!radioEncender()) delay(1000);
@@ -914,8 +941,19 @@ void loop() {
     } else {
       enlazado = buscarCanal();
 
-      if (enlazado) intervaloBusqueda = INTERVALO_BUSQUEDA_MS;
-      else intervaloBusqueda = min(intervaloBusqueda * 2, BUSQUEDA_MAX_MS);
+      if (enlazado) {
+        intervaloBusqueda = INTERVALO_BUSQUEDA_MS;
+      } else {
+        unsigned long tope = colaTam > 0 ? BUSQUEDA_MAX_CON_EVENTOS_MS : BUSQUEDA_MAX_MS;
+        intervaloBusqueda = min(intervaloBusqueda * 2, tope);
+        if (colaTam > 0) {
+          Serial.print("[Cola] ");
+          Serial.print(colaTam);
+          Serial.print(" eventos esperan al concentrador. Proximo intento en ");
+          Serial.print(intervaloBusqueda / 1000);
+          Serial.println(" s.");
+        }
+      }
     }
     fallosSeguidos = 0;
     if (enlazado) tUltimoLatido = 0;
@@ -948,7 +986,8 @@ void loop() {
   }
 
   // no duerme mientras haya algo por resolver
-  bool pendiente = colaTam > 0 || pirPendiente || Serial.available();
+  // con eventos en cola solo se queda despierto si puede enviarlos; sin enlace duerme hasta el siguiente intento
+  bool pendiente = (colaTam > 0 && enlazado) || pirPendiente || Serial.available();
   for (int i = 0; i < NUM_ACTIVOS && i < MAX_CONTACTOS; i++) {
     if (digitalRead(PINES_CONTACTOS[i]) != contactoEstable[i]) pendiente = true;
   }
