@@ -230,7 +230,7 @@ Comandos del C3 por el Monitor Serie: `ver`, `olvidar` (volver a emparejar), `ll
 
 - **Normalmente duerme** con la radio apagada y despierta por el sensor o por su latido (cada 60 s con contacto, 20 s con PIR).
 - **Cada evento se manda con confirmación** y hasta 3 reintentos. Si el concentrador no contesta, el evento se guarda en una cola en RAM de **64 eventos** (si se llena, se descarta el más antiguo).
-- **Para encontrar al concentrador** prueba primero el último canal conocido y solo cada 4.º intento barre los 13 canales. Con eventos pendientes reintenta cada **15 s o menos**; sin pendientes espacia los intentos hasta 60 s. Mientras no lo encuentra **duerme** entre intentos, no se queda despierto. El log muestra `[Cola] N eventos esperan al concentrador. Proximo intento en X s.`
+- **Para encontrar al concentrador** prueba primero el último canal conocido y barre los 13 canales cada 4.º intento (cada 2.º si hay eventos pendientes). Con eventos pendientes reintenta cada **10 s o menos**; sin pendientes espacia los intentos hasta 60 s. Mientras no lo encuentra **duerme** entre intentos, no se queda despierto. El log muestra `[Cola] N eventos esperan al concentrador. Proximo intento en X s.` y, al reencontrarlo, `[Cola] Enlace recuperado: se envian los N eventos que esperaban.` seguido de un `[Envio] … (en cola: M)` por cada uno.
 - **Sin concentrador guardado** (recién fabricado) busca despierto unos 3 minutos para dejar usar el Monitor Serie y luego duerme entre intentos de hasta 20 s. Para usar sus comandos pasado ese tiempo, reinícialo.
 - **Límite:** la cola vive en RAM. Si el C3 se reinicia o se queda sin batería con eventos pendientes, se pierden. Los eventos que el concentrador ya recibió, en cambio, están a salvo en su cola en flash.
 

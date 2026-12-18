@@ -64,9 +64,12 @@ const unsigned long VENTANA_CONSOLA_MS = 15000;
 const unsigned long ESPERA_ARMADO_MS = 30;
 const unsigned long BUSQUEDA_MAX_MS = 60000;
 // con eventos esperando se reintenta mas seguido para entregarlos pronto al volver el concentrador
-const unsigned long BUSQUEDA_MAX_CON_EVENTOS_MS = 15000;
+const unsigned long BUSQUEDA_MAX_CON_EVENTOS_MS = 10000;
 // con el canal conocido solo se prueba ese; el barrido de los 13 canales se hace cada 4 intentos
 const int INTENTOS_ENTRE_BARRIDOS = 4;
+// con eventos esperando se barren los 13 canales mas seguido: el concentrador puede volver en otro canal
+// (al reiniciar arranca en el 1 y pasa al de la red al conectar el Wi-Fi)
+const int INTENTOS_ENTRE_BARRIDOS_CON_EVENTOS = 2;
 const unsigned long ESPERA_CONFIRMACION_MS = 80;
 const unsigned long ESPERA_RESPUESTA_MS = 100;
 const int  REINTENTOS_ENVIO = 3;
@@ -453,7 +456,7 @@ bool buscarCanal() {
   Serial.println("[Enlace] Buscando el canal del concentrador.");
   if (canalHub > 0) {
     if (probarCanal(canalHub)) return true;
-    if (++intentosSinBarrido < INTENTOS_ENTRE_BARRIDOS) {
+    if (++intentosSinBarrido < (colaTam > 0 ? INTENTOS_ENTRE_BARRIDOS_CON_EVENTOS : INTENTOS_ENTRE_BARRIDOS)) {
       Serial.print("[Enlace] Sin respuesta en el canal ");
       Serial.print(canalHub);
       Serial.println(". Se reintenta.");
@@ -691,7 +694,10 @@ void vaciarCola() {
     Serial.print(cola[0].tipo == TIPO_EVENTO ? "evento " : "estado ");
     Serial.print(cola[0].sensorId);
     Serial.print(" valor=");
-    Serial.println(cola[0].valor);
+    Serial.print(cola[0].valor);
+    Serial.print(" (en cola: ");
+    Serial.print(colaTam - 1);
+    Serial.println(")");
     for (int i = 1; i < colaTam; i++) cola[i - 1] = cola[i];
     colaTam--;
   }
@@ -943,6 +949,11 @@ void loop() {
 
       if (enlazado) {
         intervaloBusqueda = INTERVALO_BUSQUEDA_MS;
+        if (colaTam > 0) {
+          Serial.print("[Cola] Enlace recuperado: se envian los ");
+          Serial.print(colaTam);
+          Serial.println(" eventos que esperaban.");
+        }
       } else {
         unsigned long tope = colaTam > 0 ? BUSQUEDA_MAX_CON_EVENTOS_MS : BUSQUEDA_MAX_MS;
         intervaloBusqueda = min(intervaloBusqueda * 2, tope);
